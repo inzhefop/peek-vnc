@@ -6,8 +6,9 @@ import QuartzCore
 /// Draws the remote framebuffer and turns local mouse/keyboard events into RFB input.
 ///
 /// Rendering: the decoder writes into `Framebuffer` (plain memory) on the network thread.
-/// On each display tick we copy the changed region into one of two IOSurfaces and make
-/// that surface the layer's contents. Swapping surfaces (rather than mutating the visible
+/// A display link (vsync, up to 120 Hz on ProMotion) checks for changes on every screen
+/// refresh, copies the changed region into one of two IOSurfaces and makes that surface the
+/// layer's contents. Swapping surfaces (rather than mutating the visible
 /// one) is what makes Core Animation pick up the new pixels without private API.
 final class FramebufferView: NSView {
     weak var session: SessionController?
@@ -29,6 +30,7 @@ final class FramebufferView: NSView {
     private var pressedKeys: [UInt16: UInt32] = [:]
     private var scrollX: CGFloat = 0
     private var scrollY: CGFloat = 0
+    private var frameLink: CADisplayLink?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -133,16 +135,39 @@ final class FramebufferView: NSView {
         rebuildCursor()
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        stopDisplayLink()
+        guard window != nil else { return }
+        let link = displayLink(target: self, selector: #selector(displayTick(_:)))
+        link.add(to: .main, forMode: .common) // keeps updating during live resize and menu tracking
+        frameLink = link
+    }
+
+    func stopDisplayLink() {
+        frameLink?.invalidate()
+        frameLink = nil
+    }
+
+    @objc private func displayTick(_ link: CADisplayLink) {
+        present()
+    }
+
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
         needsLayout = true
     }
 
     private func updateFilters() {
-        // Nearest-neighbour when pixels map 1:1 keeps text crisp; linear otherwise.
-        let oneToOne = scaling == .actualSize
-        contentLayer.magnificationFilter = oneToOne ? .nearest : .linear
-        contentLayer.minificationFilter = oneToOne ? .nearest : .linear
+        // Device pixels per remote pixel. At exact integer scales (1:1, or 2× on Retina) nearest-
+        // neighbour is pixel-perfect and keeps text crisp; anything else needs smoothing.
+        var crisp = scaling == .actualSize
+        if let fb = framebuffer, !crisp {
+            let scale = displayRect.width * (window?.backingScaleFactor ?? 2) / CGFloat(fb.width)
+            crisp = scale >= 1 && abs(scale - scale.rounded()) < 0.01
+        }
+        contentLayer.magnificationFilter = crisp ? .nearest : .linear
+        contentLayer.minificationFilter = crisp ? .nearest : .linear
     }
 
     // MARK: Cursor

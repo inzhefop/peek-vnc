@@ -19,9 +19,10 @@ enum Encoding {
     static let lastRect: Int32 = -224
     static let desktopName: Int32 = -307
     static let extendedDesktopSize: Int32 = -308
-    /// Tight JPEG quality level 9 (-32 + level) and zlib compression level 6 (-256 + level).
-    static let jpegQualityHigh: Int32 = -23
-    static let compressLevel6: Int32 = -250
+    /// Tight JPEG quality level 0–9 is pseudo-encoding -32 + level; zlib compression level
+    /// 0–9 is -256 + level. Without a quality level, Tight stays lossless.
+    static func jpegQuality(_ level: Int32) -> Int32 { -32 + level }
+    static func compressLevel(_ level: Int32) -> Int32 { -256 + level }
 }
 
 @inline(__always)

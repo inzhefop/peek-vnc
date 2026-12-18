@@ -130,6 +130,26 @@ int32_t peek_tls_write(peek_tls *tls, const void *buffer, size_t length) {
     return 0;
 }
 
+int32_t peek_tls_peer_certificate(peek_tls *tls, uint8_t *out, size_t capacity, size_t *length) {
+    SecTrustRef trust = NULL;
+    OSStatus s = SSLCopyPeerTrust(tls->ctx, &trust);
+    if (s != noErr || !trust) return s != noErr ? s : errSSLBadCert;
+    CFArrayRef chain = SecTrustCopyCertificateChain(trust);
+    CFRelease(trust);
+    if (!chain || CFArrayGetCount(chain) == 0) {
+        if (chain) CFRelease(chain);
+        return errSSLBadCert;
+    }
+    CFDataRef der = SecCertificateCopyData((SecCertificateRef)CFArrayGetValueAtIndex(chain, 0));
+    CFRelease(chain);
+    if (!der) return errSSLBadCert;
+    size_t n = (size_t)CFDataGetLength(der);
+    *length = n;
+    if (n <= capacity) CFDataGetBytes(der, CFRangeMake(0, (CFIndex)n), out);
+    CFRelease(der);
+    return 0;
+}
+
 void peek_tls_free(peek_tls *tls) {
     if (!tls) return;
     if (tls->ctx) {

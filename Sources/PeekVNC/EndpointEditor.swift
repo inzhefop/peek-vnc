@@ -62,7 +62,21 @@ struct EndpointEditor: View {
                         Text("Fit to window").tag(ScalingMode.fit)
                         Text("Actual size").tag(ScalingMode.actualSize)
                     }
+                    Picker("Picture quality", selection: $endpoint.quality) {
+                        ForEach(PictureQuality.allCases) { Text($0.title).tag($0) }
+                    }
                     Toggle("View only (don't send keyboard or mouse)", isOn: $endpoint.viewOnly)
+                } footer: {
+                    Text(endpoint.quality.summary).font(.caption).foregroundStyle(.secondary)
+                }
+                if !endpoint.trustedServerKeys.isEmpty {
+                    Section {
+                        LabeledContent("Server identity", value: "Verified")
+                        Button("Forget Server Identity") { endpoint.trustedServerKeys = [] }
+                    } footer: {
+                        Text("After forgetting, you'll be asked to verify the server's fingerprint again on the next connection.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             }
             .formStyle(.grouped)

@@ -34,9 +34,22 @@ The package uses `swift-tools-version: 5.10`, so the code compiles in Swift 5 la
 
 **Pixel pipeline.** The client always sends `SetPixelFormat` for 32bpp / depth 24 / little-endian / R<<16 G<<8 B. That makes server pixels land in memory as BGRA, the same layout as `Framebuffer` and the `'BGRA'` IOSurfaces, so decoders copy pixels almost verbatim. The only change is ORing in alpha `0xFF000000`; every write path must do that or the pixels show up transparent. ZRLE "CPIXELs" are therefore 3 bytes. If you change the negotiated pixel format, every decoder and the cursor conversion have to change too.
 
-**Rendering.** Decoders write into `Framebuffer` (plain memory) on the network thread and call `markDirty` once per rect. `scheduleDisplay()` coalesces those into at most one pending main-thread `vncClientDidUpdateFramebuffer` at a time. `FramebufferView.present()` then copies the dirty region into one of **two IOSurfaces** and sets that one as `contentLayer.contents`. Swapping surfaces is deliberate: changing the visible surface in place would need the private `-[CALayer setContentsChanged]`. Each surface also has to receive the region it missed while the other one was on screen; that is what `pendingForNext` tracks. Torn reads from the framebuffer are accepted by design.
+**Rendering.**
+- Decoders write into `Framebuffer` (plain memory) on the network thread and call `markDirty` once per rect.
+- Presentation is paced by a `CADisplayLink` in `FramebufferView`, which follows the screen's vsync (up to 120 Hz on ProMotion), not by the client's update callbacks. On each tick, `present()` copies the dirty region into one of **two IOSurfaces** and sets that one as `contentLayer.contents`.
+- Swapping surfaces is deliberate: changing the visible surface in place would need the private `-[CALayer setContentsChanged]`. Each surface also has to receive the region it missed while the other one was on screen; that is what `pendingForNext` tracks.
+- Torn reads from the framebuffer are accepted by design.
+- The display link has to be stopped when the view leaves its window (`dismantleNSView`/`viewDidMoveToWindow`). It retains its target.
+- Scaling filter: nearest-neighbour at exact integer device-pixel scales (1:1, 2×), linear otherwise.
 
-**Flow control.** As soon as a FramebufferUpdate is fully decoded, the client sends the next *incremental* update request. The server is never polled on a timer.
+**Flow control and quality.**
+- Update requests are *pipelined*: the next incremental request goes out as soon as a FramebufferUpdate header is read, so the server encodes the next frame while the client decodes this one. After a resize inside an update, the client also sends a full request.
+- The server is never polled on a timer. ContinuousUpdates/Fence are not implemented.
+- `PictureQuality` (stored per endpoint, switchable live with `VNCClient.setQuality`, which resends SetEncodings) only changes the encoding list:
+  - Lossless: ZRLE first, and Tight without a JPEG level, so it stays lossless.
+  - Balanced (the default; TigerVNC's defaults): Tight first, JPEG quality 8, compression level 2. Servers apply JPEG only to photo-like regions.
+  - Low bandwidth: Tight, JPEG quality 5, compression level 7.
+- Decoding is not the bottleneck: a worst-case 1080p ZRLE frame decodes in about 1 ms in a release build.
 
 **Encodings** (`Decoders.swift`, listed in `VNCClient.encodings` in preference order: servers use the first one they support):
 - Real encodings: ZRLE, Tight (fill, JPEG via ImageIO, and basic zlib with copy/palette/gradient filters), Hextile, Zlib, CoRRE, RRE, CopyRect and Raw.
@@ -53,8 +66,7 @@ The package uses `swift-tools-version: 5.10`, so the code compiles in Swift 5 la
 - RSA-AES (5, 6, 129, 130; `RSAAES.swift`): TigerVNC's "RA2" family. Used by wayvnc (Raspberry Pi OS Bookworm) and RealVNC Server.
   - Steps: RSA key exchange → keys derived from SHA-1/SHA-256 of both randoms → AES-EAX framed channel → key-hash check → credentials.
   - `SocketStream.enableEncryption` switches the stream to `EAXChannel` framing, and any bytes already buffered are treated as ciphertext. Types 5 and 129 stay encrypted for the whole session; the "ne" types (6, 130) call `disableEncryption()` after sending credentials.
-  - The server's RSA key is not pinned or shown to the user yet.
-- Tight (16): TightVNC's wrapper.
+  - Tight (16): TightVNC's wrapper.
   - The client always picks no tunnel, then the nested None or VNC auth.
   - When this type was used, ServerInit is followed by an *interaction-capabilities* block. `initialize` must skip it (`tightProtocol`).
 - VeNCrypt (19): TigerVNC, QEMU, libvirt and Proxmox.
@@ -62,6 +74,13 @@ The package uses `swift-tools-version: 5.10`, so the code compiles in Swift 5 la
   - The TLS* subtypes need anonymous DH suites. SecureTransport still provides them, but they haven't been tested against a real server.
   - `SocketStream.startTLS` routes all later socket I/O through `peek_tls_*`.
 - Apple Remote Desktop (30): macOS Screen Sharing with a username. Diffie-Hellman via the small Montgomery `BigUInt`, MD5 of the shared secret as the AES-128-ECB key, and a 128-byte username/password block.
+
+**Server identity (TOFU, like TigerVNC).**
+- RSA-AES server keys and VeNCrypt X.509 certificates are checked against `Configuration.trustedServerKeys`. These come from `Endpoint.trustedServerKeys`, as pins of the form `rsa:<sha256>` / `x509:<sha256>`.
+- The check happens before any credentials are sent. An unknown or changed key fails with `VNCError.serverIdentityUnverified(ServerIdentity)`, and `ServerIdentitySheet` shows the fingerprint.
+- Accepting (`SessionController.trustServerIdentity`) stores the pin, replacing any earlier key of the same kind, and reconnects.
+- The RSA fingerprint shown is TigerVNC's format (the first 8 bytes of SHA-1 over the key message), so users can compare it with TigerVNC. Pinning always uses the full SHA-256.
+- Anonymous TLS (VeNCrypt TLS*) has no identity to pin.
 
 `chooseSecurityType` prefers None, then RSA-AES, then ARD when a username is set, then VNC, then Tight, then VeNCrypt. Missing credentials make the client fail with `VNCError.credentialsRequired(needsUsername:)`, which the UI turns into `CredentialsSheet` and a reconnect. Credentials are never prompted for mid-handshake. For the wrapper types (RSA-AES, Tight, VeNCrypt), that error can come mid-handshake, once the server reveals what it needs. `authUsesUsername` decides whether a failed login prompts for a username too. When nothing usable is offered, `SecurityType.name(of:)` names the offered types in the error.
 

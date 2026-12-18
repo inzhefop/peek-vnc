@@ -234,6 +234,8 @@ private struct EndpointDetail: View {
                 row("Username", endpoint.username.isEmpty ? "—" : endpoint.username)
                 row("Password", hasPassword ? "Saved in Keychain" : "Not saved")
                 row("Mode", endpoint.viewOnly ? "View only" : "Full control")
+                row("Picture", endpoint.quality.title)
+                row("Server identity", endpoint.trustedServerKeys.isEmpty ? "Not verified" : "Verified")
                 row("Last connected", endpoint.lastConnected.map { $0.formatted(.relative(presentation: .named)) } ?? "Never")
             }
             .font(.callout)

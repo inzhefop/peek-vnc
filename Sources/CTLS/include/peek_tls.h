@@ -16,6 +16,9 @@ int32_t peek_tls_handshake(peek_tls *tls);
 long peek_tls_read(peek_tls *tls, void *buffer, size_t max);
 /// Returns 0 on success or a negative OSStatus.
 int32_t peek_tls_write(peek_tls *tls, const void *buffer, size_t length);
+/// Copies the server's leaf certificate (DER) into `out`. Sets `length` to the full size even
+/// when `capacity` is too small. Returns 0 on success, or a non-zero OSStatus.
+int32_t peek_tls_peer_certificate(peek_tls *tls, uint8_t *out, size_t capacity, size_t *length);
 void peek_tls_free(peek_tls *tls);
 
 #endif

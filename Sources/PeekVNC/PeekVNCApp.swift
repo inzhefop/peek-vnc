@@ -102,6 +102,14 @@ struct SessionCommands: Commands {
             .pickerStyle(.inline)
             .disabled(session == nil)
 
+            Picker("Picture Quality", selection: Binding(
+                get: { session?.quality ?? .balanced },
+                set: { session?.setQuality($0) }
+            )) {
+                ForEach(PictureQuality.allCases) { Text($0.title).tag($0) }
+            }
+            .disabled(session == nil)
+
             Button("Resize Window to Fit Screen") { session?.fitWindow() }
                 .keyboardShortcut("0", modifiers: [.command, .control])
                 .disabled(session?.phase != .connected)

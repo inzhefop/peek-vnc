@@ -20,7 +20,10 @@ final class SessionController: ObservableObject, VNCClientDelegate {
     @Published private(set) var desktopName = ""
     @Published private(set) var screenSize: CGSize?
     @Published var credentialRequest: CredentialRequest?
+    /// A server key awaiting the user's verdict (trust on first use).
+    @Published var identityRequest: ServerIdentity?
     @Published var scaling: ScalingMode
+    @Published private(set) var quality: PictureQuality
 
     private(set) var endpoint: Endpoint
     private let store: EndpointStore
@@ -39,6 +42,7 @@ final class SessionController: ObservableObject, VNCClientDelegate {
         self.store = store
         self.keychain = keychain
         self.scaling = endpoint.scaling
+        self.quality = endpoint.quality
     }
 
     var statusText: String {
@@ -69,7 +73,9 @@ final class SessionController: ObservableObject, VNCClientDelegate {
         let config = VNCClient.Configuration(
             host: endpoint.host, port: endpoint.port,
             username: endpoint.username.isEmpty ? nil : endpoint.username,
-            password: password, viewOnly: endpoint.viewOnly)
+            password: password, viewOnly: endpoint.viewOnly,
+            trustedServerKeys: endpoint.trustedServerKeys, quality: endpoint.quality)
+        quality = endpoint.quality
         let c = VNCClient(configuration: config)
         c.delegate = self
         client = c
@@ -100,6 +106,27 @@ final class SessionController: ObservableObject, VNCClientDelegate {
             sessionPassword = password
         }
         connect()
+    }
+
+    /// Pins the key (replacing any earlier key of the same kind) and reconnects.
+    func trustServerIdentity(_ identity: ServerIdentity) {
+        identityRequest = nil
+        if let latest = store.endpoint(endpoint.id) { endpoint = latest }
+        endpoint.trustedServerKeys.removeAll { $0.hasPrefix(identity.kind.rawValue + ":") }
+        endpoint.trustedServerKeys.append(identity.pin)
+        store.save(endpoint)
+        connect()
+    }
+
+    /// Applies immediately to the running session and is remembered for the connection.
+    func setQuality(_ newQuality: PictureQuality) {
+        quality = newQuality
+        endpoint.quality = newQuality
+        if var saved = store.endpoint(endpoint.id) {
+            saved.quality = newQuality
+            store.save(saved)
+        }
+        client?.setQuality(newQuality)
     }
 
     func setScaling(_ mode: ScalingMode) {
@@ -164,8 +191,7 @@ final class SessionController: ObservableObject, VNCClientDelegate {
     }
 
     func vncClientDidUpdateFramebuffer(_ client: VNCClient) {
-        guard client === self.client else { return }
-        desktopView?.framebufferView.present()
+        // Presentation is paced by FramebufferView's display link.
     }
 
     func vncClient(_ client: VNCClient, didUpdateCursor cursor: RemoteCursor) {
@@ -196,6 +222,11 @@ final class SessionController: ObservableObject, VNCClientDelegate {
         guard client === self.client else { return }
         desktopView?.framebufferView.releaseAllInput()
         switch error {
+        case VNCError.serverIdentityUnverified(let identity)?:
+            phase = .disconnected(identity.changed
+                ? "The server presented a different key than the one you trusted before. Connecting was stopped."
+                : "Waiting for you to verify the server's identity.")
+            identityRequest = identity
         case VNCError.credentialsRequired(let needsUsername)?:
             phase = .disconnected(nil)
             credentialRequest = CredentialRequest(needsUsername: needsUsername || !endpoint.username.isEmpty, message: nil)

@@ -5,6 +5,34 @@ public enum ScalingMode: String, Codable, CaseIterable, Sendable {
     case actualSize
 }
 
+/// Trade-off between picture fidelity and speed, expressed as the encodings the client asks for.
+public enum PictureQuality: String, Codable, CaseIterable, Identifiable, Sendable {
+    /// ZRLE / lossless Tight: pixel-exact, heavier for the server and the network.
+    case lossless
+    /// Tight with high-quality JPEG for photo-like regions only; text and UI stay lossless.
+    case balanced
+    /// Tight with stronger JPEG and compression, for slow or remote connections.
+    case lowBandwidth
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .lossless: return "Lossless"
+        case .balanced: return "Balanced"
+        case .lowBandwidth: return "Low Bandwidth"
+        }
+    }
+
+    public var summary: String {
+        switch self {
+        case .lossless: return "Pixel-perfect. Best for local networks and fast servers."
+        case .balanced: return "Sharp text with JPEG for photos and video. Smoothest on most networks."
+        case .lowBandwidth: return "Stronger compression for slow or remote connections."
+        }
+    }
+}
+
 /// A saved VNC server. Passwords are never stored here; see `KeychainStore`.
 public struct Endpoint: Codable, Identifiable, Hashable, Sendable {
     public var id: UUID
@@ -16,10 +44,15 @@ public struct Endpoint: Codable, Identifiable, Hashable, Sendable {
     public var viewOnly: Bool
     public var scaling: ScalingMode
     public var lastConnected: Date?
+    /// Accepted server keys (`ServerIdentity.pin`), for RSA-AES and VeNCrypt X.509.
+    public var trustedServerKeys: [String]
+    public var quality: PictureQuality
 
     public init(id: UUID = UUID(), name: String = "", host: String = "", port: Int = 5900,
                 username: String = "", viewOnly: Bool = false, scaling: ScalingMode = .fit,
-                lastConnected: Date? = nil) {
+                lastConnected: Date? = nil, trustedServerKeys: [String] = [], quality: PictureQuality = .balanced) {
+        self.quality = quality
+        self.trustedServerKeys = trustedServerKeys
         self.id = id
         self.name = name
         self.host = host
@@ -48,6 +81,8 @@ public struct Endpoint: Codable, Identifiable, Hashable, Sendable {
         viewOnly = try c.decodeIfPresent(Bool.self, forKey: .viewOnly) ?? false
         scaling = try c.decodeIfPresent(ScalingMode.self, forKey: .scaling) ?? .fit
         lastConnected = try c.decodeIfPresent(Date.self, forKey: .lastConnected)
+        trustedServerKeys = try c.decodeIfPresent([String].self, forKey: .trustedServerKeys) ?? []
+        quality = try c.decodeIfPresent(PictureQuality.self, forKey: .quality) ?? .balanced
     }
 
     /// Splits user input like `host:5901` or `[::1]:5901`; `host:1` (below 100) is VNC display

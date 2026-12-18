@@ -50,14 +50,36 @@ final class RSAAESTests: XCTestCase {
         let encrypted = RSAAESAuth.isAllEncrypted(type)
         func h(_ d: [UInt8]) -> [UInt8] { bits == 128 ? Array(Insecure.SHA1.hash(data: d)) : Array(SHA256.hash(data: d)) }
 
+        let key = try RSAKeys.generate(bits: 2048)
+        let serverMsg = be32(2048) + key.modulus + key.exponent
+
+        // First contact: the client must stop at the unknown key, before sending anything secret.
+        let probe = try FakeServer { s in
+            try s.write(Array("RFB 003.008\n".utf8))
+            _ = try s.bytes(12)
+            try s.write([1, type])
+            XCTAssertEqual(try s.u8(), type)
+            try s.write(serverMsg)
+            XCTAssertThrowsError(try s.u8(), "client should hang up without replying")
+        }
+        let probeRecorder = Recorder()
+        let probeClient = VNCClient(configuration: .init(host: "127.0.0.1", port: probe.port, username: "pi", password: "raspberry"))
+        await MainActor.run { probeClient.delegate = probeRecorder }
+        probeClient.start()
+        guard case .serverIdentityUnverified(let identity)? = try await probeRecorder.waitForDisconnect() as? VNCError else {
+            return XCTFail("expected an identity prompt")
+        }
+        try probe.wait()
+        XCTAssertFalse(identity.changed)
+        XCTAssertEqual(identity.sha256, hex(Array(SHA256.hash(data: serverMsg))))
+        XCTAssertEqual(identity.fingerprint, hex(Array(Insecure.SHA1.hash(data: serverMsg).prefix(8))).enumerated()
+            .map { ($0.offset > 0 && $0.offset % 2 == 0 ? "-" : "") + String($0.element) }.joined())
+
         let server = try FakeServer { s in
             try s.write(Array("RFB 003.008\n".utf8))
             _ = try s.bytes(12)
             try s.write([3, 2, type, 30]) // also offers VNC + ARD; client should prefer RSA-AES
             XCTAssertEqual(try s.u8(), type)
-
-            let key = try RSAKeys.generate(bits: 2048)
-            let serverMsg = be32(2048) + key.modulus + key.exponent
             try s.write(serverMsg)
 
             let clientBits = Int(try s.u32())
@@ -104,7 +126,8 @@ final class RSAAESTests: XCTestCase {
         }
 
         let recorder = Recorder()
-        let client = VNCClient(configuration: .init(host: "127.0.0.1", port: server.port, username: "pi", password: "raspberry"))
+        let client = VNCClient(configuration: .init(host: "127.0.0.1", port: server.port, username: "pi", password: "raspberry",
+                                                    trustedServerKeys: [identity.pin]))
         await MainActor.run { client.delegate = recorder }
         client.start()
         let fb = try await recorder.waitForUpdate()
@@ -114,5 +137,27 @@ final class RSAAESTests: XCTestCase {
         XCTAssertEqual(name, "Pi")
         try server.wait()
         client.disconnect()
+    }
+}
+
+extension RSAAESTests {
+    func testChangedKeyIsFlagged() async throws {
+        let key = try RSAKeys.generate(bits: 2048)
+        let server = try FakeServer { s in
+            try s.write(Array("RFB 003.008\n".utf8)); _ = try s.bytes(12)
+            try s.write([1, 129]); _ = try s.u8()
+            try s.write(be32(2048) + key.modulus + key.exponent)
+            _ = try? s.u8()
+        }
+        let recorder = Recorder()
+        let client = VNCClient(configuration: .init(host: "127.0.0.1", port: server.port, password: "x",
+                                                    trustedServerKeys: ["rsa:" + String(repeating: "0", count: 64)]))
+        await MainActor.run { client.delegate = recorder }
+        client.start()
+        guard case .serverIdentityUnverified(let identity)? = try await recorder.waitForDisconnect() as? VNCError else {
+            return XCTFail("expected an identity prompt")
+        }
+        XCTAssertTrue(identity.changed)
+        try server.wait()
     }
 }

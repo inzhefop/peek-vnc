@@ -138,7 +138,10 @@ enum RSAAESAuth {
 
     /// Runs the exchange up to and including sending credentials. Leaves the stream encrypted
     /// for the rest of the session for RA2/RA2_256, unencrypted for the "ne" variants.
-    static func authenticate(_ s: SocketStream, type: UInt8, username: String?, password: String) throws {
+    /// `verifyServerKey` gets the server key message and bit length; it throws to abort before
+    /// anything secret is sent.
+    static func authenticate(_ s: SocketStream, type: UInt8, username: String?, password: String,
+                             verifyServerKey: ([UInt8], Int) throws -> Void = { _, _ in }) throws {
         let keyBits = keyBits(type)
         let randomSize = keyBits / 8
 
@@ -149,6 +152,7 @@ enum RSAAESAuth {
         let serverN = try s.bytes(serverLen)
         let serverE = try s.bytes(serverLen)
         let serverKeyMessage = be32(UInt32(serverBits)) + serverN + serverE
+        try verifyServerKey(serverKeyMessage, serverBits)
         let serverKey = try RSAKeys.publicKey(modulus: serverN, exponent: serverE, bits: serverBits)
 
         // 2. Our public key, then our random encrypted to the server.

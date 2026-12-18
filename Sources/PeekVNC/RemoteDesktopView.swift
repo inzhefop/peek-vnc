@@ -94,4 +94,8 @@ struct RemoteDesktopRepresentable: NSViewRepresentable {
     func updateNSView(_ view: RemoteDesktopView, context: Context) {
         view.scaling = scaling
     }
+
+    static func dismantleNSView(_ view: RemoteDesktopView, coordinator: ()) {
+        view.framebufferView.stopDisplayLink()
+    }
 }

@@ -68,3 +68,29 @@ final class StorageTests: XCTestCase {
         XCTAssertEqual(KeySym.modifier(keyCode: 55, command: .control), KeySym.controlL)
     }
 }
+
+final class QualityTests: XCTestCase {
+    func testEncodingPreferencesPerQuality() {
+        let lossless = VNCClient.encodings(for: .lossless)
+        XCTAssertEqual(lossless.first, 16, "ZRLE first")
+        XCTAssertFalse(lossless.contains { (-32 ... -23).contains($0) }, "no JPEG quality → Tight stays lossless")
+
+        let balanced = VNCClient.encodings(for: .balanced)
+        XCTAssertEqual(balanced.first, 7, "Tight first")
+        XCTAssertTrue(balanced.contains(-24), "JPEG quality 8")
+        XCTAssertTrue(VNCClient.encodings(for: .lowBandwidth).contains(-27), "JPEG quality 5")
+
+        for q in PictureQuality.allCases {
+            let message = VNCClient.setEncodingsMessage(q)
+            XCTAssertEqual(Int(message[2]) << 8 | Int(message[3]), VNCClient.encodings(for: q).count)
+            XCTAssertEqual(message.count, 4 + 4 * VNCClient.encodings(for: q).count)
+        }
+    }
+
+    func testOlderEndpointsDefaultToBalanced() throws {
+        let json = #"{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","host":"old"}"#
+        let e = try JSONDecoder().decode(Endpoint.self, from: Data(json.utf8))
+        XCTAssertEqual(e.quality, .balanced)
+        XCTAssertEqual(e.trustedServerKeys, [])
+    }
+}

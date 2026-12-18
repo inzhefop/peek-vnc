@@ -40,6 +40,11 @@ struct SessionView: View {
                              onSubmit: controller.submitCredentials,
                              onCancel: { controller.credentialRequest = nil })
         }
+        .sheet(item: $controller.identityRequest) { identity in
+            ServerIdentitySheet(endpoint: controller.endpoint, identity: identity,
+                                onTrust: { controller.trustServerIdentity(identity) },
+                                onCancel: { controller.identityRequest = nil })
+        }
         .onAppear { controller.connect() }
         .onDisappear { controller.disconnect() }
     }
@@ -74,6 +79,68 @@ struct SessionView: View {
                 }
             }
         }
+    }
+}
+
+/// TigerVNC-style trust-on-first-use prompt for a server key.
+struct ServerIdentitySheet: View {
+    let endpoint: Endpoint
+    let identity: ServerIdentity
+    let onTrust: () -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: identity.changed ? "exclamationmark.shield.fill" : "checkmark.shield")
+                    .font(.system(size: 34))
+                    .foregroundStyle(identity.changed ? Color.red : Color.accentColor)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(identity.changed ? "The identity of “\(endpoint.displayName)” has changed"
+                                          : "Verify the identity of “\(endpoint.displayName)”")
+                        .font(.headline)
+                    Text(identity.changed
+                         ? "The server presented a different key than the one you trusted before. This can mean someone is intercepting the connection, or that the server was reinstalled or its key regenerated. Only continue if you know why it changed."
+                         : "This is the first encrypted connection to \(endpoint.address). Check that the fingerprint below matches the server's before you continue. Your credentials are only sent after you trust it.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text(identity.details).font(.callout)
+                LabeledContent("Fingerprint") {
+                    Text(identity.fingerprint)
+                        .font(.system(.body, design: .monospaced))
+                        .textSelection(.enabled)
+                }
+                if identity.kind == .rsa {
+                    Text("Same format as TigerVNC. SHA-256: \(identity.sha256)")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel, action: onCancel)
+                    .keyboardShortcut(.cancelAction)
+                if identity.changed {
+                    Button("Trust New Key and Connect", role: .destructive, action: onTrust)
+                } else {
+                    Button("Trust and Connect", action: onTrust)
+                        .keyboardShortcut(.defaultAction)
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 480)
     }
 }
 

@@ -199,6 +199,17 @@ final class SocketStream: @unchecked Sendable {
 
     // MARK: Encryption
 
+    /// DER of the TLS server's leaf certificate (after `startTLS`).
+    func peerCertificate() throws -> [UInt8] {
+        guard let tls else { throw SocketError.io("not a TLS connection") }
+        var out = [UInt8](repeating: 0, count: 64 * 1024)
+        let capacity = out.count
+        var length = 0
+        let status = peek_tls_peer_certificate(tls, &out, capacity, &length)
+        guard status == 0, length <= capacity else { throw SocketError.io("could not read the server certificate (\(status))") }
+        return Array(out.prefix(length))
+    }
+
     /// Upgrades the connection to TLS (VeNCrypt). The server must not have sent anything past
     /// what was already consumed. The certificate is not verified.
     func startTLS(anonymous: Bool) throws {

@@ -5,6 +5,8 @@ public enum VNCError: LocalizedError, Equatable {
     case serverRefused(String)
     case noSupportedSecurityType([UInt8])
     case unsupportedSubtypes(String)
+    /// The server's key isn't trusted yet (or changed). Trust it and reconnect to continue.
+    case serverIdentityUnverified(ServerIdentity)
     /// The server needs credentials we don't have. `needsUsername` is true for macOS (ARD) auth.
     case credentialsRequired(needsUsername: Bool)
     case authenticationFailed(reason: String, needsUsername: Bool)
@@ -20,6 +22,8 @@ public enum VNCError: LocalizedError, Equatable {
             let names = types.map { VNCClient.SecurityType.name(of: $0) }.joined(separator: ", ")
             return "The server only offers authentication methods Peek VNC doesn't support: \(names)."
         case .unsupportedSubtypes(let msg): return msg
+        case .serverIdentityUnverified(let identity):
+            return identity.changed ? "The server's identity has changed." : "The server's identity has not been verified yet."
         case .credentialsRequired: return "A password is required."
         case .authenticationFailed(let reason, _): return reason.isEmpty ? "Authentication failed." : "Authentication failed: \(reason)"
         case .protocolError(let msg): return "Protocol error: \(msg)"
@@ -68,9 +72,15 @@ public final class VNCClient: @unchecked Sendable {
         public var viewOnly: Bool
         public var shared: Bool
         public var connectTimeout: TimeInterval
+        /// Pins (`ServerIdentity.pin`) of server keys the user has accepted.
+        public var trustedServerKeys: [String]
+        public var quality: PictureQuality
 
         public init(host: String, port: Int = 5900, username: String? = nil, password: String? = nil,
-                    viewOnly: Bool = false, shared: Bool = true, connectTimeout: TimeInterval = 10) {
+                    viewOnly: Bool = false, shared: Bool = true, connectTimeout: TimeInterval = 10,
+                    trustedServerKeys: [String] = [], quality: PictureQuality = .balanced) {
+            self.quality = quality
+            self.trustedServerKeys = trustedServerKeys
             self.host = host
             self.port = port
             self.username = username
@@ -128,12 +138,21 @@ public final class VNCClient: @unchecked Sendable {
 
     /// Preference order matters: servers use the first one they support. CopyRect and the
     /// pseudo-encodings are capabilities rather than choices.
-    static let encodings: [Int32] = [
-        Encoding.zrle, Encoding.tight, Encoding.hextile, Encoding.zlib, Encoding.coRRE, Encoding.rre,
-        Encoding.copyRect, Encoding.raw,
-        Encoding.cursor, Encoding.xCursor, Encoding.desktopSize, Encoding.extendedDesktopSize,
-        Encoding.desktopName, Encoding.lastRect, Encoding.jpegQualityHigh, Encoding.compressLevel6,
-    ]
+    static func encodings(for quality: PictureQuality) -> [Int32] {
+        let fallbacks = [Encoding.hextile, Encoding.zlib, Encoding.coRRE, Encoding.rre, Encoding.copyRect, Encoding.raw]
+        let pseudo = [Encoding.cursor, Encoding.xCursor, Encoding.desktopSize, Encoding.extendedDesktopSize,
+                      Encoding.desktopName, Encoding.lastRect]
+        switch quality {
+        case .lossless:
+            // No JPEG quality level, so Tight stays lossless too. Low zlib effort = more fps.
+            return [Encoding.zrle, Encoding.tight] + fallbacks + pseudo + [Encoding.compressLevel(1)]
+        case .balanced:
+            // TigerVNC's defaults: Tight, JPEG quality 8 (photo regions only), compression 2.
+            return [Encoding.tight, Encoding.zrle] + fallbacks + pseudo + [Encoding.jpegQuality(8), Encoding.compressLevel(2)]
+        case .lowBandwidth:
+            return [Encoding.tight, Encoding.zrle] + fallbacks + pseudo + [Encoding.jpegQuality(5), Encoding.compressLevel(7)]
+        }
+    }
 
     private let lock = NSLock()
     private var stream: SocketStream?
@@ -313,7 +332,11 @@ public final class VNCClient: @unchecked Sendable {
         case .rsaAES, .rsaAESUnencrypted, .rsaAES256, .rsaAES256Unencrypted:
             authUsesUsername = true
             guard let password = configuration.password else { throw VNCError.credentialsRequired(needsUsername: true) }
-            try RSAAESAuth.authenticate(s, type: type, username: configuration.username, password: password)
+            try RSAAESAuth.authenticate(s, type: type, username: configuration.username, password: password,
+                                        verifyServerKey: { message, bits in
+                                            try self.verify(ServerIdentity.rsa(keyMessage: message, bits: bits,
+                                                                               trusted: self.configuration.trustedServerKeys))
+                                        })
         case .ard:
             authUsesUsername = true
             guard let password = configuration.password, let username = configuration.username, !username.isEmpty else {
@@ -326,6 +349,13 @@ public final class VNCClient: @unchecked Sendable {
             let serverKey = try s.bytes(keyLength)
             try s.write(try ARDAuth.response(generator: generator, prime: prime, serverPublicKey: serverKey,
                                              username: username, password: password))
+        }
+    }
+
+    /// Trust on first use: continue only for a key the user has accepted before.
+    private func verify(_ identity: ServerIdentity) throws {
+        guard configuration.trustedServerKeys.contains(identity.pin) else {
+            throw VNCError.serverIdentityUnverified(identity)
         }
     }
 
@@ -397,6 +427,9 @@ public final class VNCClient: @unchecked Sendable {
             guard try s.u8() == 1 else { throw VNCError.serverRefused("The server declined the TLS connection.") }
             do {
                 try s.startTLS(anonymous: chosen <= 259)
+                if chosen >= 260 { // X.509: pin the certificate before sending any credentials
+                    try verify(ServerIdentity.x509(certificate: try s.peerCertificate(), trusted: configuration.trustedServerKeys))
+                }
             } catch let e as SocketError {
                 throw VNCError.network(e.localizedDescription)
             }
@@ -439,10 +472,7 @@ public final class VNCClient: @unchecked Sendable {
         setPixelFormat += [16, 8, 0, 0, 0, 0]
         try s.write(setPixelFormat)
 
-        var setEncodings: [UInt8] = [2, 0]
-        setEncodings += be16(UInt16(Self.encodings.count))
-        for e in Self.encodings { setEncodings += be32(UInt32(bitPattern: e)) }
-        try s.write(setEncodings)
+        try s.write(Self.setEncodingsMessage(configuration.quality))
 
         zrle = try ZRLEDecoder()
         tight = try TightDecoder()
@@ -491,6 +521,11 @@ public final class VNCClient: @unchecked Sendable {
         try s.skip(1)
         let count = Int(try s.u16())
         guard var fb = framebuffer, let zrle, let tight, let zlib else { return }
+        let originalSize = (fb.width, fb.height)
+
+        // Pipelining: request the next frame *before* decoding this one, so the server encodes
+        // and sends it while we decode instead of waiting a full round trip per frame.
+        try s.write(updateRequest(incremental: true, fb))
 
         for _ in 0..<count {
             let rect = PixelRect(x: Int(try s.u16()), y: Int(try s.u16()), width: Int(try s.u16()), height: Int(try s.u16()))
@@ -555,8 +590,10 @@ public final class VNCClient: @unchecked Sendable {
             fb.markDirty(rect)
         }
 
-        // Ask for the next frame right away: the server sends it as soon as something changes.
-        try s.write(updateRequest(incremental: true, fb))
+        if (fb.width, fb.height) != originalSize {
+            // The pipelined request covered the old size; ask for the whole new screen.
+            try s.write(updateRequest(incremental: false, fb))
+        }
         scheduleDisplay()
     }
 
@@ -651,6 +688,17 @@ public final class VNCClient: @unchecked Sendable {
         guard !configuration.viewOnly else { return }
         let bytes = Array(text.data(using: .isoLatin1, allowLossyConversion: true) ?? Data())
         send([6, 0, 0, 0] + be32(UInt32(bytes.count)) + bytes)
+    }
+
+    static func setEncodingsMessage(_ quality: PictureQuality) -> [UInt8] {
+        let list = encodings(for: quality)
+        return [2, 0] + be16(UInt16(list.count)) + list.flatMap { be32(UInt32(bitPattern: $0)) }
+    }
+
+    /// Switches encodings mid-session (allowed by RFB) and repaints the screen in the new quality.
+    public func setQuality(_ quality: PictureQuality) {
+        send(Self.setEncodingsMessage(quality))
+        requestRefresh()
     }
 
     /// Requests a full (non-incremental) refresh of the screen.
