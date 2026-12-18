@@ -61,6 +61,7 @@ struct ConnectionsView: View {
         .onAppear { browser.start() }
         .onDisappear { browser.stop() }
         .frame(minWidth: 640, minHeight: 400)
+        .background(QuitWhenWindowCloses())
     }
 
     private var sidebar: some View {

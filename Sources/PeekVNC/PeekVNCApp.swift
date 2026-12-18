@@ -19,7 +19,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate()
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+}
+
+/// Quits the app when the window hosting this view is closed (used for the main window, so its
+/// red close button ends the program, including any open sessions).
+struct QuitWhenWindowCloses: NSViewRepresentable {
+    final class Watcher: NSView {
+        private var observer: NSObjectProtocol?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let observer { NotificationCenter.default.removeObserver(observer) }
+            observer = nil
+            guard let window else { return }
+            observer = NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification, object: window, queue: .main
+            ) { _ in
+                MainActor.assumeIsolated { NSApp.terminate(nil) }
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> Watcher { Watcher() }
+    func updateNSView(_ nsView: Watcher, context: Context) {}
 }
 
 @main

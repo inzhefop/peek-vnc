@@ -91,6 +91,7 @@ The package uses `swift-tools-version: 5.10`, so the code compiles in Swift 5 la
 
 **App shell.**
 - `PeekVNCApp` has three scenes: a single `Window` (`ConnectionsView`: saved endpoints plus Bonjour `_rfb._tcp` "Nearby" servers via `BonjourBrowser`), a `WindowGroup(for: UUID.self)` with one session window per endpoint id, and `Settings`.
+- Closing the main window with the red button quits the whole app (`QuitWhenWindowCloses`), and so does closing the last window of any kind. Closing a session window closes only that session.
 - Session windows have no toolbar, which keeps the title bar slim. Their actions live in the **Connection** menu (`SessionCommands`, which reaches the focused window's controller through `@FocusedObject`/`.focusedSceneObject`). All of its shortcuts use ⌃⌘, because `FramebufferView.performKeyEquivalent` keeps every ⌃⌘ combination local and forwards other ⌘ shortcuts to the remote.
 - Each session window owns a `SessionController`, which is the `VNCClientDelegate` and bridges the client to `RemoteDesktopView` (an `NSScrollView` for fit / actual-size) → `FramebufferView` (rendering, mouse and keyboard → keysyms, remote cursor as an `NSCursor`).
 - Clipboard sync is Latin-1 RFB cut text. It pushes the local clipboard when the window becomes key and pulls the remote one on `ServerCutText`.
