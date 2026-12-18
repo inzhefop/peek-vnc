@@ -118,3 +118,7 @@ swift test --filter DecoderTests  # run one test class
 ```
 
 The code is split into `PeekCore`, which handles the protocol, decoders, encryption and storage and has no UI, and `PeekVNC`, the macOS app. [CLAUDE.md](CLAUDE.md) explains the architecture in detail: threading, the rendering pipeline, and how each login method works.
+
+## License
+
+Peek VNC is released under the [MIT License](LICENSE).
