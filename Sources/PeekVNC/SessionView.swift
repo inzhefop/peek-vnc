@@ -34,8 +34,7 @@ struct SessionView: View {
         .frame(minWidth: 320, minHeight: 200)
         .background(Color.black)
         .navigationTitle(controller.endpoint.displayName)
-        .navigationSubtitle(controller.statusText)
-        .toolbar { toolbar }
+        .focusedSceneObject(controller)
         .sheet(item: $controller.credentialRequest) { request in
             CredentialsSheet(endpoint: controller.endpoint, request: request,
                              onSubmit: controller.submitCredentials,
@@ -74,34 +73,6 @@ struct SessionView: View {
                         .keyboardShortcut(.defaultAction)
                 }
             }
-        }
-    }
-
-    @ToolbarContentBuilder
-    private var toolbar: some ToolbarContent {
-        ToolbarItem {
-            Picker("Scaling", selection: Binding(get: { controller.scaling }, set: { controller.setScaling($0) })) {
-                Label("Fit to Window", systemImage: "arrow.down.right.and.arrow.up.left").tag(ScalingMode.fit)
-                Label("Actual Size", systemImage: "1.square").tag(ScalingMode.actualSize)
-            }
-            .pickerStyle(.segmented)
-            .help("Scale the remote screen to the window, or show it pixel-for-pixel")
-        }
-        ToolbarItem {
-            Menu {
-                Button("Send Ctrl-Alt-Delete") { controller.sendCtrlAltDel() }
-                Button("Refresh Screen") { controller.refresh() }
-                Button("Resize Window to Fit Screen") { controller.fitWindow() }
-                Divider()
-                if controller.phase == .connected {
-                    Button("Disconnect") { controller.disconnect() }
-                } else {
-                    Button("Reconnect") { controller.connect() }
-                }
-            } label: {
-                Label("Actions", systemImage: "ellipsis.circle")
-            }
-            .help("Session actions")
         }
     }
 }
@@ -146,7 +117,7 @@ struct CredentialsSheet: View {
                 Image(systemName: "lock.shield").font(.system(size: 30)).foregroundStyle(.tint)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Sign in to \(endpoint.displayName)").font(.headline)
-                    Text(request.needsUsername ? "Enter the name and password of a user on that Mac."
+                    Text(request.needsUsername ? "Enter the name and password of a user account on that computer."
                                                : "Enter the VNC password for \(endpoint.address).")
                         .font(.callout).foregroundStyle(.secondary)
                 }

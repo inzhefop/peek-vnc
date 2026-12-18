@@ -183,6 +183,11 @@ final class SessionController: ObservableObject, VNCClientDelegate {
         lastPasteboardChange = pb.changeCount
     }
 
+    func vncClient(_ client: VNCClient, didChangeDesktopName name: String) {
+        guard client === self.client else { return }
+        desktopName = name
+    }
+
     func vncClientDidRingBell(_ client: VNCClient) {
         NSSound.beep()
     }

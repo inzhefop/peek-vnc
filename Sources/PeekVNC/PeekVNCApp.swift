@@ -44,6 +44,7 @@ struct PeekVNCApp: App {
                 .environmentObject(store)
         }
         .defaultSize(width: 1280, height: 800)
+        .commands { SessionCommands() }
 
         Settings {
             SettingsView()
@@ -73,12 +74,53 @@ struct SettingsView: View {
                 ForEach(CommandKeyMapping.allCases) { Text($0.title).tag($0) }
             }
             Toggle("Send ⌘ shortcuts to the remote computer", isOn: $forwardShortcuts)
-            Text("⌘Q, ⌘H, ⌘` and ⌃⌘F always stay with Peek VNC. ⌥-scroll pans the view in Actual Size mode.")
+            Text("⌘Q, ⌘H, ⌘` and all ⌃⌘ shortcuts (Connection menu, full screen) stay with Peek VNC. ⌥-scroll pans the view in Actual Size mode.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
         .formStyle(.grouped)
         .frame(width: 460)
         .fixedSize()
+    }
+}
+
+/// Session actions live in the menu bar so session windows need no toolbar (slim title bar).
+struct SessionCommands: Commands {
+    @FocusedObject private var session: SessionController?
+
+    var body: some Commands {
+        CommandMenu("Connection") {
+            Picker("Scaling", selection: Binding(
+                get: { session?.scaling ?? .fit },
+                set: { session?.setScaling($0) }
+            )) {
+                Text("Fit to Window").tag(ScalingMode.fit)
+                    .keyboardShortcut("1", modifiers: [.command, .control])
+                Text("Actual Size").tag(ScalingMode.actualSize)
+                    .keyboardShortcut("2", modifiers: [.command, .control])
+            }
+            .pickerStyle(.inline)
+            .disabled(session == nil)
+
+            Button("Resize Window to Fit Screen") { session?.fitWindow() }
+                .keyboardShortcut("0", modifiers: [.command, .control])
+                .disabled(session?.phase != .connected)
+            Divider()
+            Button("Send Ctrl-Alt-Delete") { session?.sendCtrlAltDel() }
+                .keyboardShortcut(.delete, modifiers: [.command, .control])
+                .disabled(session?.phase != .connected)
+            Button("Refresh Screen") { session?.refresh() }
+                .keyboardShortcut("r", modifiers: [.command, .control])
+                .disabled(session?.phase != .connected)
+            Divider()
+            if session?.phase == .connected {
+                Button("Disconnect") { session?.disconnect() }
+                    .keyboardShortcut("d", modifiers: [.command, .control])
+            } else {
+                Button("Reconnect") { session?.connect() }
+                    .keyboardShortcut("d", modifiers: [.command, .control])
+                    .disabled(session == nil)
+            }
+        }
     }
 }

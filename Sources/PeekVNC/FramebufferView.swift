@@ -273,7 +273,7 @@ final class FramebufferView: NSView {
     }
 
     /// ⌘-shortcuts arrive here instead of keyDown. Forward them unless they are ones the
-    /// app must keep (quit, hide, full screen, window cycling), or forwarding is off.
+    /// app must keep (quit, hide, window cycling, any ⌃⌘ combination), or forwarding is off.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard window?.firstResponder === self, event.type == .keyDown,
               event.modifierFlags.contains(.command) else {
@@ -283,7 +283,7 @@ final class FramebufferView: NSView {
         let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let reserved = (flags == .command && ["q", "h", "`"].contains(chars))
-            || (flags == [.command, .control] && chars == "f")
+            || flags == [.command, .control] // ⌃⌘ shortcuts drive the Connection menu
         if !forward || reserved { return super.performKeyEquivalent(with: event) }
 
         // AppKit doesn't reliably deliver keyUp for ⌘-combinations, so send press and release now.

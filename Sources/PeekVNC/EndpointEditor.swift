@@ -42,7 +42,7 @@ struct EndpointEditor: View {
                         .autocorrectionDisabled()
                 }
                 Section {
-                    TextField("Username", text: $endpoint.username, prompt: Text("Only for macOS Screen Sharing"))
+                    TextField("Username", text: $endpoint.username, prompt: Text("For Macs and Raspberry Pi (system login)"))
                         .textContentType(.username)
                         .autocorrectionDisabled()
                     SecureField("Password", text: $password,

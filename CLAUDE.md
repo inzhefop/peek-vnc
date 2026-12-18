@@ -23,6 +23,7 @@ Use `make run` to try the app, not `swift run`. Without the `.app` bundle there 
 - `Sources/PeekCore`: a library with no UI and no AppKit. It holds the RFB protocol, decoders, auth, persistence and Keychain code, and everything in it is unit-testable.
 - `Sources/PeekVNC`: the app shell (SwiftUI scenes, plus AppKit views for rendering and input).
 - `Sources/CZlib`: a system-library module map over `<zlib.h>`.
+- `Sources/CTLS`: a tiny C wrapper around SecureTransport, the TLS for VeNCrypt. It lives in C because SecureTransport is deprecated: the pragma there keeps the warnings out of the Swift build, and the deprecated API is the only built-in way to run TLS over an existing BSD socket. Server certificates are accepted without verification.
 - `Support/Info.plist`: copied into the bundle by `scripts/build-app.sh`. Bump versions here.
 
 The package uses `swift-tools-version: 5.10`, so the code compiles in Swift 5 language mode (no strict concurrency).
@@ -37,9 +38,32 @@ The package uses `swift-tools-version: 5.10`, so the code compiles in Swift 5 la
 
 **Flow control.** As soon as a FramebufferUpdate is fully decoded, the client sends the next *incremental* update request. The server is never polled on a timer.
 
-**Encodings** (`Decoders.swift`, listed in `VNCClient.encodings` in preference order): ZRLE, Hextile, CopyRect and Raw, plus the pseudo-encodings Cursor, DesktopSize, ExtendedDesktopSize and LastRect. The ZRLE `Inflater` is a single zlib stream that persists for the whole connection, as the spec requires; never reset it between rects. Before decoding, `handleFramebufferUpdate` checks every rect against the framebuffer bounds, and fills are clipped. Keep both checks whenever you add a decoder, because the server is untrusted input.
+**Encodings** (`Decoders.swift`, listed in `VNCClient.encodings` in preference order: servers use the first one they support):
+- Real encodings: ZRLE, Tight (fill, JPEG via ImageIO, and basic zlib with copy/palette/gradient filters), Hextile, Zlib, CoRRE, RRE, CopyRect and Raw.
+- Pseudo-encodings: Cursor, XCursor, DesktopSize, ExtendedDesktopSize, DesktopName, LastRect, Tight JPEG quality 9 and compression level 6.
+- Pixel formats differ: ZRLE's CPIXEL is 3 bytes **B,G,R**, while Tight's TPIXEL is 3 bytes **R,G,B**.
+- Zlib streams persist for the whole connection: one for ZRLE, one for Zlib, four for Tight. Tight resets a stream only when the server's control byte asks for it. Never reset them between rects otherwise.
+- Before decoding, `handleFramebufferUpdate` checks every rect against the framebuffer bounds, and fills and subrects are clipped. Keep both checks whenever you add a decoder, because the server is untrusted input.
 
-**Auth.** None (1), VNC (2: DES with bit-reversed key bytes) and Apple Remote Desktop (30), which is what macOS Screen Sharing uses with a username. ARD uses Diffie-Hellman via the small Montgomery `BigUInt`, MD5 of the shared secret as the AES-128-ECB key, and a 128-byte username/password block. `chooseSecurityType` prefers None, then ARD when a username is set, then VNC. If credentials are missing, the client fails *before* sending anything, with `VNCError.credentialsRequired(needsUsername:)`. The UI then shows `CredentialsSheet` and reconnects: credentials are retried by reconnecting, not by prompting mid-handshake.
+**Version negotiation.** The client answers `RFB 003.008` to 3.8+, Apple's 3.889, and any major above 3 (RealVNC sends 4.x/5.0). It answers 3.7 to 3.7, and 3.3 to everything else, including UltraVNC's 3.4/3.6.
+
+**Auth.** Supported security types:
+- None (1).
+- VNC (2): DES with bit-reversed key bytes.
+- RSA-AES (5, 6, 129, 130; `RSAAES.swift`): TigerVNC's "RA2" family. Used by wayvnc (Raspberry Pi OS Bookworm) and RealVNC Server.
+  - Steps: RSA key exchange → keys derived from SHA-1/SHA-256 of both randoms → AES-EAX framed channel → key-hash check → credentials.
+  - `SocketStream.enableEncryption` switches the stream to `EAXChannel` framing, and any bytes already buffered are treated as ciphertext. Types 5 and 129 stay encrypted for the whole session; the "ne" types (6, 130) call `disableEncryption()` after sending credentials.
+  - The server's RSA key is not pinned or shown to the user yet.
+- Tight (16): TightVNC's wrapper.
+  - The client always picks no tunnel, then the nested None or VNC auth.
+  - When this type was used, ServerInit is followed by an *interaction-capabilities* block. `initialize` must skip it (`tightProtocol`).
+- VeNCrypt (19): TigerVNC, QEMU, libvirt and Proxmox.
+  - Subtypes, in order of preference: X509 (certificate TLS) > TLS (anonymous TLS) > unencrypted. Within each, the client prefers one it has credentials for.
+  - The TLS* subtypes need anonymous DH suites. SecureTransport still provides them, but they haven't been tested against a real server.
+  - `SocketStream.startTLS` routes all later socket I/O through `peek_tls_*`.
+- Apple Remote Desktop (30): macOS Screen Sharing with a username. Diffie-Hellman via the small Montgomery `BigUInt`, MD5 of the shared secret as the AES-128-ECB key, and a 128-byte username/password block.
+
+`chooseSecurityType` prefers None, then RSA-AES, then ARD when a username is set, then VNC, then Tight, then VeNCrypt. Missing credentials make the client fail with `VNCError.credentialsRequired(needsUsername:)`, which the UI turns into `CredentialsSheet` and a reconnect. Credentials are never prompted for mid-handshake. For the wrapper types (RSA-AES, Tight, VeNCrypt), that error can come mid-handshake, once the server reveals what it needs. `authUsesUsername` decides whether a failed login prompts for a username too. When nothing usable is offered, `SecurityType.name(of:)` names the offered types in the error.
 
 **Persistence.**
 - `EndpointStore` (a `@MainActor ObservableObject`) writes `~/Library/Application Support/Peek VNC/endpoints.json`. `Endpoint.init(from:)` uses `decodeIfPresent` with defaults for every field except `id` and `host`, so new fields have to follow the same pattern to keep old files loading.
@@ -48,6 +72,7 @@ The package uses `swift-tools-version: 5.10`, so the code compiles in Swift 5 la
 
 **App shell.**
 - `PeekVNCApp` has three scenes: a single `Window` (`ConnectionsView`: saved endpoints plus Bonjour `_rfb._tcp` "Nearby" servers via `BonjourBrowser`), a `WindowGroup(for: UUID.self)` with one session window per endpoint id, and `Settings`.
+- Session windows have no toolbar, which keeps the title bar slim. Their actions live in the **Connection** menu (`SessionCommands`, which reaches the focused window's controller through `@FocusedObject`/`.focusedSceneObject`). All of its shortcuts use ⌃⌘, because `FramebufferView.performKeyEquivalent` keeps every ⌃⌘ combination local and forwards other ⌘ shortcuts to the remote.
 - Each session window owns a `SessionController`, which is the `VNCClientDelegate` and bridges the client to `RemoteDesktopView` (an `NSScrollView` for fit / actual-size) → `FramebufferView` (rendering, mouse and keyboard → keysyms, remote cursor as an `NSCursor`).
 - Clipboard sync is Latin-1 RFB cut text. It pushes the local clipboard when the window becomes key and pulls the remote one on `ServerCutText`.
 
@@ -60,5 +85,8 @@ The package uses `swift-tools-version: 5.10`, so the code compiles in Swift 5 la
 ## Testing notes
 
 - `ClientTests` drive a real `VNCClient` against `FakeServer`, a scripted RFB server on a loopback socket that reuses `SocketStream` for its own I/O. Add protocol features there end-to-end.
-- Crypto and bignum tests use fixed vectors from `openssl enc -des-ecb` and Python's `pow()`. Regenerate them the same way if you need more.
+- Crypto and bignum tests use fixed vectors from `openssl enc -des-ecb`, Python's `pow()`, RFC 4493 (CMAC) and the EAX paper.
+- `RSAAESTests` contains an independent server-side implementation of the RA2 handshake.
+- `CompatibilityTests` cover the other encodings and auth wrappers; `Deflater` there produces server-side zlib streams.
+- VeNCrypt TLS isn't in the suite, because `FakeServer` can't do TLS. It was checked by hand against a Python `ssl` server with a self-signed certificate (X509Vnc). Regenerate them the same way if you need more.
 - `testKeychainRoundTrip` touches the real login keychain, under a unique throwaway service name.

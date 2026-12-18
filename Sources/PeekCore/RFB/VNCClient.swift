@@ -4,6 +4,7 @@ public enum VNCError: LocalizedError, Equatable {
     case unsupportedVersion(String)
     case serverRefused(String)
     case noSupportedSecurityType([UInt8])
+    case unsupportedSubtypes(String)
     /// The server needs credentials we don't have. `needsUsername` is true for macOS (ARD) auth.
     case credentialsRequired(needsUsername: Bool)
     case authenticationFailed(reason: String, needsUsername: Bool)
@@ -16,7 +17,9 @@ public enum VNCError: LocalizedError, Equatable {
         case .unsupportedVersion(let v): return "Unsupported server protocol version “\(v)”."
         case .serverRefused(let reason): return "The server refused the connection: \(reason)"
         case .noSupportedSecurityType(let types):
-            return "The server requires an unsupported authentication method (types \(types.map(String.init).joined(separator: ", ")))."
+            let names = types.map { VNCClient.SecurityType.name(of: $0) }.joined(separator: ", ")
+            return "The server only offers authentication methods Peek VNC doesn't support: \(names)."
+        case .unsupportedSubtypes(let msg): return msg
         case .credentialsRequired: return "A password is required."
         case .authenticationFailed(let reason, _): return reason.isEmpty ? "Authentication failed." : "Authentication failed: \(reason)"
         case .protocolError(let msg): return "Protocol error: \(msg)"
@@ -45,8 +48,13 @@ public protocol VNCClientDelegate: AnyObject {
     func vncClient(_ client: VNCClient, didUpdateCursor cursor: RemoteCursor)
     func vncClient(_ client: VNCClient, didReceiveClipboard text: String)
     func vncClientDidRingBell(_ client: VNCClient)
+    func vncClient(_ client: VNCClient, didChangeDesktopName name: String)
     /// `error` is nil when the disconnect was requested locally.
     func vncClient(_ client: VNCClient, didDisconnectWithError error: Error?)
+}
+
+public extension VNCClientDelegate {
+    func vncClient(_ client: VNCClient, didChangeDesktopName name: String) {}
 }
 
 /// An RFB (VNC) client connection. Runs the protocol on a dedicated blocking network thread;
@@ -79,6 +87,36 @@ public final class VNCClient: @unchecked Sendable {
 
     public enum SecurityType: UInt8 {
         case none = 1, vnc = 2, ard = 30
+        /// RSA-AES (TigerVNC, wayvnc on Raspberry Pi OS, RealVNC Server). "ne" = session not encrypted.
+        case rsaAES = 5, rsaAESUnencrypted = 6, rsaAES256 = 129, rsaAES256Unencrypted = 130
+        /// TightVNC's wrapper (tunnels + nested None/VNC auth).
+        case tight = 16
+        /// VeNCrypt: TLS / X.509 / Plain, used by TigerVNC, QEMU, libvirt, Proxmox.
+        case veNCrypt = 19
+
+        static func name(of type: UInt8) -> String {
+            switch type {
+            case 0: return "invalid"
+            case 1: return "None"
+            case 2: return "VNC password"
+            case 5, 6, 129, 130: return "RSA-AES (\(type))"
+            case 13, 14: return "RealVNC proprietary (\(type))"
+            case 16: return "Tight"
+            case 17: return "UltraVNC (17)"
+            case 18: return "TLS (18)"
+            case 19: return "VeNCrypt"
+            case 20: return "GTK-VNC SASL"
+            case 21: return "MD5 hash"
+            case 22: return "xvp"
+            case 30: return "Apple Remote Desktop"
+            case 33, 35, 36: return "Apple (\(type))"
+            case 113: return "UltraVNC MS-Logon II"
+            default: return "type \(type)"
+            }
+        }
+
+        static let rsaAESPreference: [SecurityType] = [.rsaAES256, .rsaAES, .rsaAES256Unencrypted, .rsaAESUnencrypted]
+        var isRSAAES: Bool { Self.rsaAESPreference.contains(self) }
     }
 
     public let configuration: Configuration
@@ -88,9 +126,13 @@ public final class VNCClient: @unchecked Sendable {
     public static let buttonLeft: UInt8 = 1, buttonMiddle: UInt8 = 2, buttonRight: UInt8 = 4
     public static let wheelUp: UInt8 = 8, wheelDown: UInt8 = 16, wheelLeft: UInt8 = 32, wheelRight: UInt8 = 64
 
+    /// Preference order matters: servers use the first one they support. CopyRect and the
+    /// pseudo-encodings are capabilities rather than choices.
     static let encodings: [Int32] = [
-        Encoding.zrle, Encoding.hextile, Encoding.copyRect, Encoding.raw,
-        Encoding.cursor, Encoding.desktopSize, Encoding.extendedDesktopSize, Encoding.lastRect,
+        Encoding.zrle, Encoding.tight, Encoding.hextile, Encoding.zlib, Encoding.coRRE, Encoding.rre,
+        Encoding.copyRect, Encoding.raw,
+        Encoding.cursor, Encoding.xCursor, Encoding.desktopSize, Encoding.extendedDesktopSize,
+        Encoding.desktopName, Encoding.lastRect, Encoding.jpegQualityHigh, Encoding.compressLevel6,
     ]
 
     private let lock = NSLock()
@@ -103,6 +145,12 @@ public final class VNCClient: @unchecked Sendable {
     private let sendQueue = DispatchQueue(label: "peekvnc.send", qos: .userInteractive)
     private var framebuffer: Framebuffer?
     private var zrle: ZRLEDecoder?
+    private var tight: TightDecoder?
+    private var zlib: ZlibDecoder?
+    /// The Tight security type was used, so ServerInit carries interaction capabilities.
+    private var tightProtocol = false
+    /// Whether the chosen auth method uses a username (for the credentials prompt on failure).
+    private var authUsesUsername = false
 
     public init(configuration: Configuration) {
         self.configuration = configuration
@@ -188,12 +236,12 @@ public final class VNCClient: @unchecked Sendable {
         guard version.hasPrefix("RFB "), let dot = version.firstIndex(of: "."),
               let major = Int(version[version.index(version.startIndex, offsetBy: 4)..<dot]),
               let minor = Int(version[version.index(after: dot)...].trimmingCharacters(in: .whitespacesAndNewlines)),
-              major == 3
+              major >= 3
         else {
             throw VNCError.unsupportedVersion(version.trimmingCharacters(in: .whitespacesAndNewlines))
         }
-        // 3.889 is Apple's variant of 3.8.
-        let useMinor = minor >= 8 ? 8 : (minor == 7 ? 7 : 3)
+        // Newer majors (RealVNC 4.x/5.0) and Apple's 3.889 accept 3.8; UltraVNC's 3.4/3.6 are 3.3.
+        let useMinor = major > 3 || minor >= 8 ? 8 : (minor == 7 ? 7 : 3)
         try s.write(Array("RFB 003.00\(useMinor)\n".utf8))
 
         notify { $0.vncClient(self, didChangePhase: .authenticating) }
@@ -220,7 +268,7 @@ public final class VNCClient: @unchecked Sendable {
             let result = try s.u32()
             if result != 0 {
                 let reason = useMinor >= 8 ? (try? readReason(s)) ?? "" : ""
-                throw VNCError.authenticationFailed(reason: reason, needsUsername: type == SecurityType.ard.rawValue)
+                throw VNCError.authenticationFailed(reason: reason, needsUsername: authUsesUsername)
             }
         }
     }
@@ -229,6 +277,11 @@ public final class VNCClient: @unchecked Sendable {
         let hasUsername = !(configuration.username ?? "").isEmpty
         let hasPassword = configuration.password != nil
         if offered.contains(SecurityType.none.rawValue) { return SecurityType.none.rawValue }
+        if let rsa = SecurityType.rsaAESPreference.first(where: { offered.contains($0.rawValue) }) {
+            // Whether a username is needed is only known mid-handshake; ask for both up front.
+            guard hasPassword else { throw VNCError.credentialsRequired(needsUsername: !hasUsername) }
+            return rsa.rawValue
+        }
         if offered.contains(SecurityType.ard.rawValue), hasUsername {
             guard hasPassword else { throw VNCError.credentialsRequired(needsUsername: true) }
             return SecurityType.ard.rawValue
@@ -237,6 +290,9 @@ public final class VNCClient: @unchecked Sendable {
             guard hasPassword else { throw VNCError.credentialsRequired(needsUsername: false) }
             return SecurityType.vnc.rawValue
         }
+        // Wrappers whose inner method is only known mid-handshake.
+        if offered.contains(SecurityType.tight.rawValue) { return SecurityType.tight.rawValue }
+        if offered.contains(SecurityType.veNCrypt.rawValue) { return SecurityType.veNCrypt.rawValue }
         if offered.contains(SecurityType.ard.rawValue) {
             throw VNCError.credentialsRequired(needsUsername: true)
         }
@@ -249,10 +305,17 @@ public final class VNCClient: @unchecked Sendable {
         case .none:
             return
         case .vnc:
-            guard let password = configuration.password else { throw VNCError.credentialsRequired(needsUsername: false) }
-            let challenge = try s.bytes(16)
-            try s.write(try VNCAuth.response(challenge: challenge, password: password))
+            try vncAuth(s)
+        case .tight:
+            try tightSecurity(s)
+        case .veNCrypt:
+            try veNCrypt(s)
+        case .rsaAES, .rsaAESUnencrypted, .rsaAES256, .rsaAES256Unencrypted:
+            authUsesUsername = true
+            guard let password = configuration.password else { throw VNCError.credentialsRequired(needsUsername: true) }
+            try RSAAESAuth.authenticate(s, type: type, username: configuration.username, password: password)
         case .ard:
+            authUsesUsername = true
             guard let password = configuration.password, let username = configuration.username, !username.isEmpty else {
                 throw VNCError.credentialsRequired(needsUsername: true)
             }
@@ -263,6 +326,87 @@ public final class VNCClient: @unchecked Sendable {
             let serverKey = try s.bytes(keyLength)
             try s.write(try ARDAuth.response(generator: generator, prime: prime, serverPublicKey: serverKey,
                                              username: username, password: password))
+        }
+    }
+
+    private func vncAuth(_ s: SocketStream) throws {
+        guard let password = configuration.password else { throw VNCError.credentialsRequired(needsUsername: false) }
+        let challenge = try s.bytes(16)
+        try s.write(try VNCAuth.response(challenge: challenge, password: password))
+    }
+
+    /// TightVNC security type: optional tunnel negotiation, then a list of auth capabilities.
+    private func tightSecurity(_ s: SocketStream) throws {
+        tightProtocol = true
+        let tunnels = Int(try s.u32())
+        guard tunnels < 256 else { throw VNCError.protocolError("Bad Tight tunnel count") }
+        if tunnels > 0 {
+            try s.skip(tunnels * 16)
+            try s.write(be32(0)) // NOTUNNEL
+        }
+        let count = Int(try s.u32())
+        guard count < 256 else { throw VNCError.protocolError("Bad Tight auth count") }
+        if count == 0 { return }
+        var codes: [Int32] = []
+        for _ in 0..<count {
+            codes.append(try s.s32())
+            try s.skip(12) // vendor + name
+        }
+        if codes.contains(1) {
+            try s.write(be32(1))
+        } else if codes.contains(2) {
+            guard configuration.password != nil else { throw VNCError.credentialsRequired(needsUsername: false) }
+            try s.write(be32(2))
+            try vncAuth(s)
+        } else {
+            throw VNCError.unsupportedSubtypes("The TightVNC server requires an unsupported authentication method (\(codes.map(String.init).joined(separator: ", "))).")
+        }
+    }
+
+    /// VeNCrypt: picks the most secure subtype we have credentials for, upgrading to TLS if needed.
+    private func veNCrypt(_ s: SocketStream) throws {
+        let major = try s.u8(), minor = try s.u8()
+        guard major == 0, minor >= 2 else {
+            throw VNCError.unsupportedSubtypes("Unsupported VeNCrypt version \(major).\(minor).")
+        }
+        try s.write([0, 2])
+        guard try s.u8() == 0 else { throw VNCError.serverRefused("VeNCrypt version not accepted") }
+        let count = Int(try s.u8())
+        var subtypes: [UInt32] = []
+        for _ in 0..<count { subtypes.append(try s.u32()) }
+
+        let plain: Set<UInt32> = [256, 259, 262]   // username + password
+        let vnc: Set<UInt32> = [2, 258, 261]       // VNC password
+        let hasUsername = !(configuration.username ?? "").isEmpty
+        let hasPassword = configuration.password != nil
+        func usable(_ t: UInt32) -> Bool {
+            if plain.contains(t) { return hasUsername && hasPassword }
+            if vnc.contains(t) { return hasPassword }
+            return true
+        }
+        // X.509 (certificate) TLS first, then anonymous TLS, then unencrypted.
+        let preference: [UInt32] = [262, 261, 260, 259, 258, 257, 2, 256, 1]
+        guard let chosen = preference.first(where: { subtypes.contains($0) && usable($0) }) else {
+            if subtypes.contains(where: plain.contains) { throw VNCError.credentialsRequired(needsUsername: true) }
+            if subtypes.contains(where: vnc.contains) { throw VNCError.credentialsRequired(needsUsername: false) }
+            throw VNCError.unsupportedSubtypes("The server only offers VeNCrypt methods Peek VNC doesn't support (\(subtypes.map(String.init).joined(separator: ", "))).")
+        }
+        try s.write(be32(chosen))
+
+        if chosen >= 257 {
+            guard try s.u8() == 1 else { throw VNCError.serverRefused("The server declined the TLS connection.") }
+            do {
+                try s.startTLS(anonymous: chosen <= 259)
+            } catch let e as SocketError {
+                throw VNCError.network(e.localizedDescription)
+            }
+        }
+        if plain.contains(chosen) {
+            authUsesUsername = true
+            let user = Array((configuration.username ?? "").utf8), pass = Array((configuration.password ?? "").utf8)
+            try s.write(be32(UInt32(user.count)) + be32(UInt32(pass.count)) + user + pass)
+        } else if vnc.contains(chosen) {
+            try vncAuth(s)
         }
     }
 
@@ -283,6 +427,11 @@ public final class VNCClient: @unchecked Sendable {
         let nameLength = Int(try s.u32())
         guard nameLength < 1 << 20 else { throw VNCError.protocolError("Oversized desktop name") }
         let name = String(decoding: try s.bytes(nameLength), as: UTF8.self)
+        if tightProtocol {
+            // Interaction capabilities: counts of server-message, client-message and encoding caps.
+            let serverCaps = Int(try s.u16()), clientCaps = Int(try s.u16()), encodingCaps = Int(try s.u16())
+            try s.skip(2 + (serverCaps + clientCaps + encodingCaps) * 16)
+        }
 
         // 32bpp, depth 24, little-endian true colour, R<<16 G<<8 B: matches Framebuffer's BGRA layout.
         var setPixelFormat: [UInt8] = [0, 0, 0, 0, 32, 24, 0, 1]
@@ -296,6 +445,8 @@ public final class VNCClient: @unchecked Sendable {
         try s.write(setEncodings)
 
         zrle = try ZRLEDecoder()
+        tight = try TightDecoder()
+        zlib = try ZlibDecoder()
         let fb = Framebuffer(width: width, height: height)
 
         lock.lock()
@@ -339,7 +490,7 @@ public final class VNCClient: @unchecked Sendable {
     private func handleFramebufferUpdate(_ s: SocketStream) throws {
         try s.skip(1)
         let count = Int(try s.u16())
-        guard var fb = framebuffer, let zrle else { return }
+        guard var fb = framebuffer, let zrle, let tight, let zlib else { return }
 
         for _ in 0..<count {
             let rect = PixelRect(x: Int(try s.u16()), y: Int(try s.u16()), width: Int(try s.u16()), height: Int(try s.u16()))
@@ -359,6 +510,15 @@ public final class VNCClient: @unchecked Sendable {
                 continue
             case Encoding.cursor:
                 try handleCursor(s, rect)
+                continue
+            case Encoding.xCursor:
+                try handleXCursor(s, rect)
+                continue
+            case Encoding.desktopName:
+                let length = Int(try s.u32())
+                guard length < 1 << 20 else { throw VNCError.protocolError("Oversized desktop name") }
+                let name = String(decoding: try s.bytes(length), as: UTF8.self)
+                notify { $0.vncClient(self, didChangeDesktopName: name) }
                 continue
             default:
                 break
@@ -381,6 +541,14 @@ public final class VNCClient: @unchecked Sendable {
                 try HextileDecoder.decode(s, into: fb, rect)
             case Encoding.zrle:
                 try zrle.decode(s, into: fb, rect)
+            case Encoding.tight:
+                try tight.decode(s, into: fb, rect)
+            case Encoding.zlib:
+                try zlib.decode(s, into: fb, rect)
+            case Encoding.rre:
+                try RREDecoder.decode(s, into: fb, rect, compact: false)
+            case Encoding.coRRE:
+                try RREDecoder.decode(s, into: fb, rect, compact: true)
             default:
                 throw VNCError.unsupportedEncoding(encoding)
             }
@@ -420,6 +588,31 @@ public final class VNCClient: @unchecked Sendable {
             }
         }
         // For the cursor pseudo-encoding the rect origin is the hotspot.
+        let cursor = RemoteCursor(width: r.width, height: r.height, hotspotX: r.x, hotspotY: r.y, rgba: rgba)
+        notify { $0.vncClient(self, didUpdateCursor: cursor) }
+    }
+
+    /// X cursor pseudo-encoding: two colours plus a 1-bit bitmap and mask.
+    private func handleXCursor(_ s: SocketStream, _ r: PixelRect) throws {
+        guard r.width > 0, r.height > 0 else {
+            let cursor = RemoteCursor(width: 0, height: 0, hotspotX: 0, hotspotY: 0, rgba: [])
+            notify { $0.vncClient(self, didUpdateCursor: cursor) }
+            return
+        }
+        let colors = try s.bytes(6) // foreground RGB, background RGB
+        let rowBytes = (r.width + 7) / 8
+        let bitmap = try s.bytes(rowBytes * r.height)
+        let mask = try s.bytes(rowBytes * r.height)
+        var rgba = [UInt8](repeating: 0, count: r.width * r.height * 4)
+        for y in 0..<r.height {
+            for x in 0..<r.width {
+                let bit = UInt8(0x80) >> UInt8(x % 8)
+                guard mask[y * rowBytes + x / 8] & bit != 0 else { continue }
+                let c = bitmap[y * rowBytes + x / 8] & bit != 0 ? 0 : 3
+                let i = (y * r.width + x) * 4
+                rgba[i] = colors[c]; rgba[i + 1] = colors[c + 1]; rgba[i + 2] = colors[c + 2]; rgba[i + 3] = 255
+            }
+        }
         let cursor = RemoteCursor(width: r.width, height: r.height, hotspotX: r.x, hotspotY: r.y, rgba: rgba)
         notify { $0.vncClient(self, didUpdateCursor: cursor) }
     }

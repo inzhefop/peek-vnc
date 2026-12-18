@@ -117,6 +117,8 @@ final class ClientTests: XCTestCase {
 @MainActor
 final class Recorder: VNCClientDelegate {
     private(set) var desktopName = ""
+    private(set) var renamedTo: String?
+    private(set) var cursor: RemoteCursor?
     private var framebuffer: Framebuffer?
     private var updated = false
     private var clipboard: String?
@@ -146,7 +148,8 @@ final class Recorder: VNCClientDelegate {
     }
     func vncClient(_ client: VNCClient, didResize framebuffer: Framebuffer) { self.framebuffer = framebuffer }
     func vncClientDidUpdateFramebuffer(_ client: VNCClient) { updated = true }
-    func vncClient(_ client: VNCClient, didUpdateCursor cursor: RemoteCursor) {}
+    func vncClient(_ client: VNCClient, didUpdateCursor cursor: RemoteCursor) { self.cursor = cursor }
+    func vncClient(_ client: VNCClient, didChangeDesktopName name: String) { renamedTo = name }
     func vncClient(_ client: VNCClient, didReceiveClipboard text: String) { clipboard = text }
     func vncClientDidRingBell(_ client: VNCClient) {}
     func vncClient(_ client: VNCClient, didDisconnectWithError error: Error?) {
