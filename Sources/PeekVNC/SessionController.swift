@@ -1,0 +1,207 @@
+import AppKit
+import PeekCore
+import SwiftUI
+
+struct CredentialRequest: Identifiable {
+    let id = UUID()
+    var needsUsername: Bool
+    var message: String?
+}
+
+/// One remote session (one window). Owns the `VNCClient` and bridges it to the views.
+@MainActor
+final class SessionController: ObservableObject, VNCClientDelegate {
+    enum Phase: Equatable {
+        case idle, connecting, authenticating, connected
+        case disconnected(String?)
+    }
+
+    @Published private(set) var phase: Phase = .idle
+    @Published private(set) var desktopName = ""
+    @Published private(set) var screenSize: CGSize?
+    @Published var credentialRequest: CredentialRequest?
+    @Published var scaling: ScalingMode
+
+    private(set) var endpoint: Endpoint
+    private let store: EndpointStore
+    private let keychain: KeychainStore
+    private(set) var client: VNCClient?
+    private weak var desktopView: RemoteDesktopView?
+    private var framebuffer: Framebuffer?
+    private var cursor: RemoteCursor?
+    /// Password typed this session without "remember"; never persisted.
+    private var sessionPassword: String?
+    private var lastPasteboardChange = NSPasteboard.general.changeCount
+    private var hasFittedWindow = false
+
+    init(endpoint: Endpoint, store: EndpointStore, keychain: KeychainStore = KeychainStore()) {
+        self.endpoint = endpoint
+        self.store = store
+        self.keychain = keychain
+        self.scaling = endpoint.scaling
+    }
+
+    var statusText: String {
+        switch phase {
+        case .idle, .connecting: return "Connecting…"
+        case .authenticating: return "Authenticating…"
+        case .connected:
+            if let s = screenSize { return "\(desktopName.isEmpty ? endpoint.address : desktopName) — \(Int(s.width))×\(Int(s.height))" }
+            return desktopName
+        case .disconnected: return "Disconnected"
+        }
+    }
+
+    func attach(_ view: RemoteDesktopView) {
+        desktopView = view
+        view.framebufferView.session = self
+        view.framebufferView.setFramebuffer(framebuffer)
+        if let cursor { view.framebufferView.setRemoteCursor(cursor) }
+    }
+
+    // MARK: Connection
+
+    func connect() {
+        client?.delegate = nil
+        client?.disconnect()
+        if let latest = store.endpoint(endpoint.id) { endpoint = latest }
+        let password = sessionPassword ?? keychain.password(for: endpoint.id)
+        let config = VNCClient.Configuration(
+            host: endpoint.host, port: endpoint.port,
+            username: endpoint.username.isEmpty ? nil : endpoint.username,
+            password: password, viewOnly: endpoint.viewOnly)
+        let c = VNCClient(configuration: config)
+        c.delegate = self
+        client = c
+        phase = .connecting
+        c.start()
+    }
+
+    func disconnect() {
+        desktopView?.framebufferView.releaseAllInput()
+        client?.disconnect()
+    }
+
+    func submitCredentials(username: String, password: String, remember: Bool) {
+        credentialRequest = nil
+        if username != endpoint.username {
+            endpoint.username = username
+            store.save(endpoint)
+        }
+        if remember {
+            do {
+                try keychain.setPassword(password, for: endpoint.id, label: "Peek VNC: \(endpoint.displayName)")
+                sessionPassword = nil
+            } catch {
+                sessionPassword = password
+            }
+        } else {
+            keychain.deletePassword(for: endpoint.id)
+            sessionPassword = password
+        }
+        connect()
+    }
+
+    func setScaling(_ mode: ScalingMode) {
+        scaling = mode
+        endpoint.scaling = mode
+        if var saved = store.endpoint(endpoint.id) {
+            saved.scaling = mode
+            store.save(saved)
+        }
+        if mode == .actualSize { desktopView?.fitWindowToFramebuffer() }
+    }
+
+    func sendCtrlAltDel() { desktopView?.framebufferView.sendCtrlAltDel() }
+    func refresh() { client?.requestRefresh() }
+    func fitWindow() { desktopView?.fitWindowToFramebuffer() }
+
+    func pushLocalClipboardIfChanged() {
+        let pb = NSPasteboard.general
+        guard pb.changeCount != lastPasteboardChange else { return }
+        lastPasteboardChange = pb.changeCount
+        if phase == .connected, let text = pb.string(forType: .string) {
+            client?.sendClipboard(text)
+        }
+    }
+
+    // MARK: VNCClientDelegate
+
+    func vncClient(_ client: VNCClient, didChangePhase phase: VNCClient.Phase) {
+        guard client === self.client else { return }
+        switch phase {
+        case .connecting: self.phase = .connecting
+        case .authenticating: self.phase = .authenticating
+        case .connected: self.phase = .connected
+        }
+    }
+
+    func vncClient(_ client: VNCClient, didConnect desktopName: String, framebuffer: Framebuffer) {
+        guard client === self.client else { return }
+        self.desktopName = desktopName
+        store.markConnected(endpoint.id)
+        install(framebuffer)
+        // Give the server our clipboard on connect.
+        lastPasteboardChange = -1
+        pushLocalClipboardIfChanged()
+    }
+
+    func vncClient(_ client: VNCClient, didResize framebuffer: Framebuffer) {
+        guard client === self.client else { return }
+        install(framebuffer)
+    }
+
+    private func install(_ fb: Framebuffer) {
+        let sizeChanged = framebuffer.map { $0.width != fb.width || $0.height != fb.height } ?? true
+        framebuffer = fb
+        screenSize = CGSize(width: fb.width, height: fb.height)
+        desktopView?.framebufferView.setFramebuffer(fb)
+        desktopView?.needsLayout = true
+        if sizeChanged && (!hasFittedWindow || scaling == .actualSize) {
+            hasFittedWindow = true
+            DispatchQueue.main.async { [weak self] in self?.desktopView?.fitWindowToFramebuffer() }
+        }
+    }
+
+    func vncClientDidUpdateFramebuffer(_ client: VNCClient) {
+        guard client === self.client else { return }
+        desktopView?.framebufferView.present()
+    }
+
+    func vncClient(_ client: VNCClient, didUpdateCursor cursor: RemoteCursor) {
+        guard client === self.client else { return }
+        self.cursor = cursor
+        desktopView?.framebufferView.setRemoteCursor(cursor)
+    }
+
+    func vncClient(_ client: VNCClient, didReceiveClipboard text: String) {
+        guard client === self.client, !endpoint.viewOnly else { return }
+        let pb = NSPasteboard.general
+        guard pb.string(forType: .string) != text else { return }
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        lastPasteboardChange = pb.changeCount
+    }
+
+    func vncClientDidRingBell(_ client: VNCClient) {
+        NSSound.beep()
+    }
+
+    func vncClient(_ client: VNCClient, didDisconnectWithError error: Error?) {
+        guard client === self.client else { return }
+        desktopView?.framebufferView.releaseAllInput()
+        switch error {
+        case VNCError.credentialsRequired(let needsUsername)?:
+            phase = .disconnected(nil)
+            credentialRequest = CredentialRequest(needsUsername: needsUsername || !endpoint.username.isEmpty, message: nil)
+        case VNCError.authenticationFailed(let reason, let needsUsername)?:
+            sessionPassword = nil
+            phase = .disconnected(error?.localizedDescription)
+            credentialRequest = CredentialRequest(
+                needsUsername: needsUsername,
+                message: reason.isEmpty ? "The password was not accepted." : reason)
+        default:
+            phase = .disconnected(error?.localizedDescription)
+        }
+    }
+}

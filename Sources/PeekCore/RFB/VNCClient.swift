@@ -1,0 +1,484 @@
+import Foundation
+
+public enum VNCError: LocalizedError, Equatable {
+    case unsupportedVersion(String)
+    case serverRefused(String)
+    case noSupportedSecurityType([UInt8])
+    /// The server needs credentials we don't have. `needsUsername` is true for macOS (ARD) auth.
+    case credentialsRequired(needsUsername: Bool)
+    case authenticationFailed(reason: String, needsUsername: Bool)
+    case protocolError(String)
+    case unsupportedEncoding(Int32)
+    case network(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .unsupportedVersion(let v): return "Unsupported server protocol version “\(v)”."
+        case .serverRefused(let reason): return "The server refused the connection: \(reason)"
+        case .noSupportedSecurityType(let types):
+            return "The server requires an unsupported authentication method (types \(types.map(String.init).joined(separator: ", ")))."
+        case .credentialsRequired: return "A password is required."
+        case .authenticationFailed(let reason, _): return reason.isEmpty ? "Authentication failed." : "Authentication failed: \(reason)"
+        case .protocolError(let msg): return "Protocol error: \(msg)"
+        case .unsupportedEncoding(let e): return "The server sent an unsupported encoding (\(e))."
+        case .network(let msg): return msg
+        }
+    }
+}
+
+/// Image for the remote cursor (cursor pseudo-encoding). RGBA, premultiplied, 8 bits/channel.
+public struct RemoteCursor: Sendable {
+    public let width: Int
+    public let height: Int
+    public let hotspotX: Int
+    public let hotspotY: Int
+    public let rgba: [UInt8]
+}
+
+/// All callbacks are delivered on the main thread, in order.
+@MainActor
+public protocol VNCClientDelegate: AnyObject {
+    func vncClient(_ client: VNCClient, didChangePhase phase: VNCClient.Phase)
+    func vncClient(_ client: VNCClient, didConnect desktopName: String, framebuffer: Framebuffer)
+    func vncClient(_ client: VNCClient, didResize framebuffer: Framebuffer)
+    func vncClientDidUpdateFramebuffer(_ client: VNCClient)
+    func vncClient(_ client: VNCClient, didUpdateCursor cursor: RemoteCursor)
+    func vncClient(_ client: VNCClient, didReceiveClipboard text: String)
+    func vncClientDidRingBell(_ client: VNCClient)
+    /// `error` is nil when the disconnect was requested locally.
+    func vncClient(_ client: VNCClient, didDisconnectWithError error: Error?)
+}
+
+/// An RFB (VNC) client connection. Runs the protocol on a dedicated blocking network thread;
+/// input methods may be called from any thread and are sent on a serial queue.
+public final class VNCClient: @unchecked Sendable {
+    public struct Configuration: Sendable {
+        public var host: String
+        public var port: Int
+        public var username: String?
+        public var password: String?
+        public var viewOnly: Bool
+        public var shared: Bool
+        public var connectTimeout: TimeInterval
+
+        public init(host: String, port: Int = 5900, username: String? = nil, password: String? = nil,
+                    viewOnly: Bool = false, shared: Bool = true, connectTimeout: TimeInterval = 10) {
+            self.host = host
+            self.port = port
+            self.username = username
+            self.password = password
+            self.viewOnly = viewOnly
+            self.shared = shared
+            self.connectTimeout = connectTimeout
+        }
+    }
+
+    public enum Phase: Equatable, Sendable {
+        case connecting, authenticating, connected
+    }
+
+    public enum SecurityType: UInt8 {
+        case none = 1, vnc = 2, ard = 30
+    }
+
+    public let configuration: Configuration
+    public weak var delegate: VNCClientDelegate?
+
+    /// Pointer button bits.
+    public static let buttonLeft: UInt8 = 1, buttonMiddle: UInt8 = 2, buttonRight: UInt8 = 4
+    public static let wheelUp: UInt8 = 8, wheelDown: UInt8 = 16, wheelLeft: UInt8 = 32, wheelRight: UInt8 = 64
+
+    static let encodings: [Int32] = [
+        Encoding.zrle, Encoding.hextile, Encoding.copyRect, Encoding.raw,
+        Encoding.cursor, Encoding.desktopSize, Encoding.extendedDesktopSize, Encoding.lastRect,
+    ]
+
+    private let lock = NSLock()
+    private var stream: SocketStream?
+    private var isConnected = false
+    private var cancelled = false
+    private var finished = false
+    private var displayPending = false
+
+    private let sendQueue = DispatchQueue(label: "peekvnc.send", qos: .userInteractive)
+    private var framebuffer: Framebuffer?
+    private var zrle: ZRLEDecoder?
+
+    public init(configuration: Configuration) {
+        self.configuration = configuration
+    }
+
+    // MARK: Lifecycle
+
+    public func start() {
+        let thread = Thread { [self] in run() }
+        thread.name = "PeekVNC network"
+        thread.qualityOfService = .userInteractive
+        thread.start()
+    }
+
+    public func disconnect() {
+        lock.lock()
+        cancelled = true
+        let s = stream
+        lock.unlock()
+        s?.shutdown()
+    }
+
+    private func run() {
+        do {
+            notify { $0.vncClient(self, didChangePhase: .connecting) }
+            let s: SocketStream
+            do {
+                s = try SocketStream.connect(host: configuration.host, port: configuration.port, timeout: configuration.connectTimeout)
+            } catch let e as SocketError {
+                throw VNCError.network(e.localizedDescription)
+            }
+            lock.lock()
+            stream = s
+            let wasCancelled = cancelled
+            lock.unlock()
+            if wasCancelled { throw CancellationError() }
+
+            try handshake(s)
+            try initialize(s)
+            try messageLoop(s)
+        } catch {
+            finish(error)
+        }
+    }
+
+    private func finish(_ error: Error) {
+        lock.lock()
+        let wasCancelled = cancelled
+        let alreadyFinished = finished
+        finished = true
+        isConnected = false
+        stream = nil
+        lock.unlock()
+        guard !alreadyFinished else { return }
+
+        let reported: Error?
+        if wasCancelled || error is CancellationError {
+            reported = nil
+        } else if let e = error as? SocketError {
+            reported = VNCError.network(e.localizedDescription)
+        } else if error is AuthError {
+            reported = VNCError.protocolError("Could not compute the authentication response.")
+        } else {
+            reported = error
+        }
+        notify { $0.vncClient(self, didDisconnectWithError: reported) }
+    }
+
+    private func notify(_ body: @escaping @MainActor (VNCClientDelegate) -> Void) {
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                guard let d = self.delegate else { return }
+                body(d)
+            }
+        }
+    }
+
+    // MARK: Handshake
+
+    private func handshake(_ s: SocketStream) throws {
+        let versionBytes = try s.bytes(12)
+        let version = String(decoding: versionBytes, as: UTF8.self)
+        guard version.hasPrefix("RFB "), let dot = version.firstIndex(of: "."),
+              let major = Int(version[version.index(version.startIndex, offsetBy: 4)..<dot]),
+              let minor = Int(version[version.index(after: dot)...].trimmingCharacters(in: .whitespacesAndNewlines)),
+              major == 3
+        else {
+            throw VNCError.unsupportedVersion(version.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        // 3.889 is Apple's variant of 3.8.
+        let useMinor = minor >= 8 ? 8 : (minor == 7 ? 7 : 3)
+        try s.write(Array("RFB 003.00\(useMinor)\n".utf8))
+
+        notify { $0.vncClient(self, didChangePhase: .authenticating) }
+
+        let type: UInt8
+        if useMinor == 3 {
+            let t = try s.u32()
+            if t == 0 { throw VNCError.serverRefused(try readReason(s)) }
+            guard t <= 255 else { throw VNCError.noSupportedSecurityType([]) }
+            type = UInt8(t)
+            guard SecurityType(rawValue: type) != nil else { throw VNCError.noSupportedSecurityType([type]) }
+        } else {
+            let count = Int(try s.u8())
+            if count == 0 { throw VNCError.serverRefused(try readReason(s)) }
+            let offered = try s.bytes(count)
+            type = try chooseSecurityType(offered)
+            try s.write([type])
+        }
+
+        try authenticate(s, type: type)
+
+        // 3.8 always sends a SecurityResult; earlier versions only for non-None types.
+        if useMinor >= 8 || type != SecurityType.none.rawValue {
+            let result = try s.u32()
+            if result != 0 {
+                let reason = useMinor >= 8 ? (try? readReason(s)) ?? "" : ""
+                throw VNCError.authenticationFailed(reason: reason, needsUsername: type == SecurityType.ard.rawValue)
+            }
+        }
+    }
+
+    private func chooseSecurityType(_ offered: [UInt8]) throws -> UInt8 {
+        let hasUsername = !(configuration.username ?? "").isEmpty
+        let hasPassword = configuration.password != nil
+        if offered.contains(SecurityType.none.rawValue) { return SecurityType.none.rawValue }
+        if offered.contains(SecurityType.ard.rawValue), hasUsername {
+            guard hasPassword else { throw VNCError.credentialsRequired(needsUsername: true) }
+            return SecurityType.ard.rawValue
+        }
+        if offered.contains(SecurityType.vnc.rawValue) {
+            guard hasPassword else { throw VNCError.credentialsRequired(needsUsername: false) }
+            return SecurityType.vnc.rawValue
+        }
+        if offered.contains(SecurityType.ard.rawValue) {
+            throw VNCError.credentialsRequired(needsUsername: true)
+        }
+        throw VNCError.noSupportedSecurityType(offered)
+    }
+
+    private func authenticate(_ s: SocketStream, type: UInt8) throws {
+        guard let security = SecurityType(rawValue: type) else { throw VNCError.noSupportedSecurityType([type]) }
+        switch security {
+        case .none:
+            return
+        case .vnc:
+            guard let password = configuration.password else { throw VNCError.credentialsRequired(needsUsername: false) }
+            let challenge = try s.bytes(16)
+            try s.write(try VNCAuth.response(challenge: challenge, password: password))
+        case .ard:
+            guard let password = configuration.password, let username = configuration.username, !username.isEmpty else {
+                throw VNCError.credentialsRequired(needsUsername: true)
+            }
+            let generator = try s.u16()
+            let keyLength = Int(try s.u16())
+            guard keyLength > 0, keyLength <= 1024 else { throw VNCError.protocolError("Bad ARD key length \(keyLength)") }
+            let prime = try s.bytes(keyLength)
+            let serverKey = try s.bytes(keyLength)
+            try s.write(try ARDAuth.response(generator: generator, prime: prime, serverPublicKey: serverKey,
+                                             username: username, password: password))
+        }
+    }
+
+    private func readReason(_ s: SocketStream) throws -> String {
+        let length = Int(try s.u32())
+        guard length < 1 << 20 else { throw VNCError.protocolError("Oversized reason string") }
+        return String(decoding: try s.bytes(length), as: UTF8.self)
+    }
+
+    // MARK: Initialization
+
+    private func initialize(_ s: SocketStream) throws {
+        try s.write([configuration.shared ? 1 : 0])
+
+        let width = Int(try s.u16())
+        let height = Int(try s.u16())
+        try s.skip(16) // server pixel format; we override it below
+        let nameLength = Int(try s.u32())
+        guard nameLength < 1 << 20 else { throw VNCError.protocolError("Oversized desktop name") }
+        let name = String(decoding: try s.bytes(nameLength), as: UTF8.self)
+
+        // 32bpp, depth 24, little-endian true colour, R<<16 G<<8 B: matches Framebuffer's BGRA layout.
+        var setPixelFormat: [UInt8] = [0, 0, 0, 0, 32, 24, 0, 1]
+        setPixelFormat += be16(255) + be16(255) + be16(255)
+        setPixelFormat += [16, 8, 0, 0, 0, 0]
+        try s.write(setPixelFormat)
+
+        var setEncodings: [UInt8] = [2, 0]
+        setEncodings += be16(UInt16(Self.encodings.count))
+        for e in Self.encodings { setEncodings += be32(UInt32(bitPattern: e)) }
+        try s.write(setEncodings)
+
+        zrle = try ZRLEDecoder()
+        let fb = Framebuffer(width: width, height: height)
+
+        lock.lock()
+        framebuffer = fb
+        isConnected = true
+        lock.unlock()
+
+        try s.write(updateRequest(incremental: false, fb))
+        notify { $0.vncClient(self, didConnect: name, framebuffer: fb) }
+        notify { $0.vncClient(self, didChangePhase: .connected) }
+    }
+
+    // MARK: Message loop
+
+    private func messageLoop(_ s: SocketStream) throws {
+        while true {
+            let type = try s.u8()
+            switch type {
+            case 0:
+                try handleFramebufferUpdate(s)
+            case 1: // SetColourMapEntries: we use true colour, just skip
+                try s.skip(1)
+                _ = try s.u16()
+                let count = Int(try s.u16())
+                try s.skip(count * 6)
+            case 2:
+                notify { $0.vncClientDidRingBell(self) }
+            case 3:
+                try s.skip(3)
+                let length = Int(try s.u32())
+                guard length < 64 << 20 else { throw VNCError.protocolError("Oversized clipboard") }
+                let data = try s.bytes(length)
+                let text = String(data: Data(data), encoding: .isoLatin1) ?? ""
+                notify { $0.vncClient(self, didReceiveClipboard: text) }
+            default:
+                throw VNCError.protocolError("Unknown server message type \(type)")
+            }
+        }
+    }
+
+    private func handleFramebufferUpdate(_ s: SocketStream) throws {
+        try s.skip(1)
+        let count = Int(try s.u16())
+        guard var fb = framebuffer, let zrle else { return }
+
+        for _ in 0..<count {
+            let rect = PixelRect(x: Int(try s.u16()), y: Int(try s.u16()), width: Int(try s.u16()), height: Int(try s.u16()))
+            let encoding = try s.s32()
+
+            switch encoding {
+            case Encoding.lastRect:
+                break
+            case Encoding.desktopSize:
+                fb = resize(to: rect.width, rect.height)
+                continue
+            case Encoding.extendedDesktopSize:
+                let screens = Int(try s.u8())
+                try s.skip(3 + screens * 16)
+                // y carries the status; non-zero is a reply to a resize request we never send.
+                if rect.y == 0 { fb = resize(to: rect.width, rect.height) }
+                continue
+            case Encoding.cursor:
+                try handleCursor(s, rect)
+                continue
+            default:
+                break
+            }
+            if encoding == Encoding.lastRect { break }
+
+            guard fb.contains(rect) else {
+                throw VNCError.protocolError("Rectangle \(rect) outside \(fb.width)x\(fb.height) framebuffer")
+            }
+            switch encoding {
+            case Encoding.raw:
+                try RawDecoder.decode(s, into: fb, rect)
+            case Encoding.copyRect:
+                let sx = Int(try s.u16()), sy = Int(try s.u16())
+                guard fb.contains(PixelRect(x: sx, y: sy, width: rect.width, height: rect.height)) else {
+                    throw VNCError.protocolError("CopyRect source outside framebuffer")
+                }
+                fb.copy(fromX: sx, fromY: sy, toX: rect.x, toY: rect.y, width: rect.width, height: rect.height)
+            case Encoding.hextile:
+                try HextileDecoder.decode(s, into: fb, rect)
+            case Encoding.zrle:
+                try zrle.decode(s, into: fb, rect)
+            default:
+                throw VNCError.unsupportedEncoding(encoding)
+            }
+            fb.markDirty(rect)
+        }
+
+        // Ask for the next frame right away: the server sends it as soon as something changes.
+        try s.write(updateRequest(incremental: true, fb))
+        scheduleDisplay()
+    }
+
+    private func resize(to width: Int, _ height: Int) -> Framebuffer {
+        let fb = Framebuffer(width: width, height: height)
+        lock.lock()
+        framebuffer = fb
+        lock.unlock()
+        notify { $0.vncClient(self, didResize: fb) }
+        return fb
+    }
+
+    private func handleCursor(_ s: SocketStream, _ r: PixelRect) throws {
+        let pixelBytes = r.width * r.height * 4
+        let maskBytes = (r.width + 7) / 8 * r.height
+        let pixels = try s.bytes(pixelBytes)
+        let mask = try s.bytes(maskBytes)
+        var rgba = [UInt8](repeating: 0, count: r.width * r.height * 4)
+        let maskRow = (r.width + 7) / 8
+        for y in 0..<r.height {
+            for x in 0..<r.width {
+                let visible = mask[y * maskRow + x / 8] & (0x80 >> UInt8(x % 8)) != 0
+                guard visible else { continue }
+                let i = (y * r.width + x) * 4
+                rgba[i] = pixels[i + 2]
+                rgba[i + 1] = pixels[i + 1]
+                rgba[i + 2] = pixels[i]
+                rgba[i + 3] = 255
+            }
+        }
+        // For the cursor pseudo-encoding the rect origin is the hotspot.
+        let cursor = RemoteCursor(width: r.width, height: r.height, hotspotX: r.x, hotspotY: r.y, rgba: rgba)
+        notify { $0.vncClient(self, didUpdateCursor: cursor) }
+    }
+
+    /// Coalesces display notifications so the main thread never falls behind the network.
+    private func scheduleDisplay() {
+        lock.lock()
+        if displayPending { lock.unlock(); return }
+        displayPending = true
+        lock.unlock()
+        notify { d in
+            self.lock.lock()
+            self.displayPending = false
+            self.lock.unlock()
+            d.vncClientDidUpdateFramebuffer(self)
+        }
+    }
+
+    private func updateRequest(incremental: Bool, _ fb: Framebuffer) -> [UInt8] {
+        [3, incremental ? 1 : 0] + be16(0) + be16(0) + be16(UInt16(clamping: fb.width)) + be16(UInt16(clamping: fb.height))
+    }
+
+    // MARK: Input (any thread)
+
+    public func sendKey(_ keysym: UInt32, down: Bool) {
+        guard !configuration.viewOnly else { return }
+        send([4, down ? 1 : 0, 0, 0] + be32(keysym))
+    }
+
+    public func sendPointer(x: Int, y: Int, buttons: UInt8) {
+        guard !configuration.viewOnly else { return }
+        send([5, buttons] + be16(UInt16(clamping: max(x, 0))) + be16(UInt16(clamping: max(y, 0))))
+    }
+
+    public func sendClipboard(_ text: String) {
+        guard !configuration.viewOnly else { return }
+        let bytes = Array(text.data(using: .isoLatin1, allowLossyConversion: true) ?? Data())
+        send([6, 0, 0, 0] + be32(UInt32(bytes.count)) + bytes)
+    }
+
+    /// Requests a full (non-incremental) refresh of the screen.
+    public func requestRefresh() {
+        lock.lock()
+        let fb = framebuffer
+        lock.unlock()
+        guard let fb else { return }
+        send(updateRequest(incremental: false, fb))
+    }
+
+    private func send(_ message: [UInt8]) {
+        lock.lock()
+        let s = isConnected ? stream : nil
+        lock.unlock()
+        guard let s else { return }
+        sendQueue.async { try? s.write(message) }
+    }
+}
+
+@inline(__always) func be16(_ v: UInt16) -> [UInt8] { [UInt8(v >> 8), UInt8(v & 0xFF)] }
+@inline(__always) func be32(_ v: UInt32) -> [UInt8] {
+    [UInt8(v >> 24), UInt8((v >> 16) & 0xFF), UInt8((v >> 8) & 0xFF), UInt8(v & 0xFF)]
+}
