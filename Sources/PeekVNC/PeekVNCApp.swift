@@ -10,6 +10,7 @@ enum SceneID {
 enum Preferences {
     static let commandKey = "commandKeyMapping"
     static let forwardShortcuts = "forwardShortcuts"
+    static let screenPreviews = "showScreenPreviews"
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -90,16 +91,34 @@ private struct NewConnectionButton: View {
 struct SettingsView: View {
     @AppStorage(Preferences.commandKey) private var commandKey = CommandKeyMapping.superKey
     @AppStorage(Preferences.forwardShortcuts) private var forwardShortcuts = true
+    @AppStorage(Preferences.screenPreviews) private var screenPreviews = true
 
     var body: some View {
         Form {
-            Picker("Send ⌘ Command as", selection: $commandKey) {
-                ForEach(CommandKeyMapping.allCases) { Text($0.title).tag($0) }
+            Section {
+                Toggle("Show screen previews", isOn: $screenPreviews)
+                    .onChange(of: screenPreviews) { _, on in
+                        if !on { ScreenPreviews.shared.deleteAll() }
+                    }
+            } header: {
+                Text("Connections")
+            } footer: {
+                Text("Shows each connection's last screen instead of its icon. Previews are saved only on this Mac; turning this off deletes them.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
-            Toggle("Send ⌘ shortcuts to the remote computer", isOn: $forwardShortcuts)
-            Text("⌘Q, ⌘H, ⌘` and all ⌃⌘ shortcuts (Connection menu, full screen) stay with Peek VNC. ⌥-scroll pans the view in Actual Size mode.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            Section {
+                Picker("Send ⌘ Command as", selection: $commandKey) {
+                    ForEach(CommandKeyMapping.allCases) { Text($0.title).tag($0) }
+                }
+                Toggle("Send ⌘ shortcuts to the remote computer", isOn: $forwardShortcuts)
+            } header: {
+                Text("Keyboard")
+            } footer: {
+                Text("⌘Q, ⌘H, ⌘` and all ⌃⌘ shortcuts (Connection menu, full screen) stay with Peek VNC. ⌥-scroll pans the view in Actual Size mode.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
         .formStyle(.grouped)
         .frame(width: 460)

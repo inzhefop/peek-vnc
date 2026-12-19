@@ -88,6 +88,8 @@ The package uses `swift-tools-version: 5.10`, so the code compiles in Swift 5 la
 
 **Persistence.**
 - `EndpointStore` (a `@MainActor ObservableObject`) writes `~/Library/Application Support/Peek VNC/endpoints.json`. `Endpoint.init(from:)` uses `decodeIfPresent` with defaults for every field except `id` and `host`, so new fields have to follow the same pattern to keep old files loading.
+- Each endpoint has an icon: `symbol` (an SF Symbol name; `Endpoint.resolvedSymbol` falls back to `display` if this macOS lacks it) and `tint` (`EndpointTint`, mapped to system colours in the app). The editor offers `EndpointSymbols.all`.
+- Screen previews: `ScreenPreviewStore` writes a downscaled JPEG per endpoint id to `~/Library/Application Support/Peek VNC/Previews/`. `SessionController` captures one 4 s after connecting, then every minute and when the session ends, but only after the first framebuffer update, so previews are never blank. The app-side `ScreenPreviews.shared` encodes off the main thread and bumps `revision` so the detail pane reloads. The `showScreenPreviews` default (on) gates capture and display, and turning it off deletes all previews.
 - Passwords never go into that JSON. `KeychainStore` keeps them as generic-password items: service `com.peekvnc.PeekVNC.credentials`, account = endpoint UUID.
 - Ad-hoc signed builds change identity on every rebuild, so macOS may ask for Keychain access again after a rebuild. That is expected.
 

@@ -33,6 +33,12 @@ public enum PictureQuality: String, Codable, CaseIterable, Identifiable, Sendabl
     }
 }
 
+/// Colour of a connection's icon tile. The app maps these to system colours.
+public enum EndpointTint: String, Codable, CaseIterable, Identifiable, Sendable {
+    case blue, purple, pink, red, orange, yellow, green, teal, graphite
+    public var id: String { rawValue }
+}
+
 /// A saved VNC server. Passwords are never stored here; see `KeychainStore`.
 public struct Endpoint: Codable, Identifiable, Hashable, Sendable {
     public var id: UUID
@@ -47,11 +53,19 @@ public struct Endpoint: Codable, Identifiable, Hashable, Sendable {
     /// Accepted server keys (`ServerIdentity.pin`), for RSA-AES and VeNCrypt X.509.
     public var trustedServerKeys: [String]
     public var quality: PictureQuality
+    /// SF Symbol name and colour for the connection's icon.
+    public var symbol: String
+    public var tint: EndpointTint
+
+    public static let defaultSymbol = "display"
 
     public init(id: UUID = UUID(), name: String = "", host: String = "", port: Int = 5900,
                 username: String = "", viewOnly: Bool = false, scaling: ScalingMode = .fit,
-                lastConnected: Date? = nil, trustedServerKeys: [String] = [], quality: PictureQuality = .balanced) {
+                lastConnected: Date? = nil, trustedServerKeys: [String] = [], quality: PictureQuality = .balanced,
+                symbol: String = Endpoint.defaultSymbol, tint: EndpointTint = .blue) {
         self.quality = quality
+        self.symbol = symbol
+        self.tint = tint
         self.trustedServerKeys = trustedServerKeys
         self.id = id
         self.name = name
@@ -83,6 +97,8 @@ public struct Endpoint: Codable, Identifiable, Hashable, Sendable {
         lastConnected = try c.decodeIfPresent(Date.self, forKey: .lastConnected)
         trustedServerKeys = try c.decodeIfPresent([String].self, forKey: .trustedServerKeys) ?? []
         quality = try c.decodeIfPresent(PictureQuality.self, forKey: .quality) ?? .balanced
+        symbol = try c.decodeIfPresent(String.self, forKey: .symbol) ?? Endpoint.defaultSymbol
+        tint = (try? c.decodeIfPresent(EndpointTint.self, forKey: .tint)) ?? .blue
     }
 
     /// Splits user input like `host:5901` or `[::1]:5901`; `host:1` (below 100) is VNC display

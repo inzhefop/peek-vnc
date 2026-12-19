@@ -39,6 +39,9 @@ final class SessionController: ObservableObject, VNCClientDelegate {
     private var lastPasteboardChange = NSPasteboard.general.changeCount
     private var hasFittedWindow = false
     private var toastTask: Task<Void, Never>?
+    private var previewTask: Task<Void, Never>?
+    /// At least one framebuffer update arrived, so a preview won't be a blank screen.
+    private var hasPicture = false
 
     struct Toast: Equatable {
         var systemImage: String
@@ -93,6 +96,8 @@ final class SessionController: ObservableObject, VNCClientDelegate {
     }
 
     func disconnect() {
+        if phase == .connected { capturePreview() }
+        stopPreviews()
         desktopView?.framebufferView.releaseAllInput()
         client?.disconnect()
     }
@@ -217,6 +222,8 @@ final class SessionController: ObservableObject, VNCClientDelegate {
         self.desktopName = desktopName
         store.markConnected(endpoint.id)
         install(framebuffer)
+        hasPicture = false
+        startPreviews()
         // Give the server our clipboard on connect.
         lastPasteboardChange = -1
         pushLocalClipboardIfChanged()
@@ -241,6 +248,32 @@ final class SessionController: ObservableObject, VNCClientDelegate {
 
     func vncClientDidUpdateFramebuffer(_ client: VNCClient) {
         // Presentation is paced by FramebufferView's display link.
+        if client === self.client { hasPicture = true }
+    }
+
+    // MARK: Screen previews
+
+    /// Snapshots for the connections page: shortly after connecting, then every minute, and once
+    /// more when the session ends.
+    private func startPreviews() {
+        previewTask?.cancel()
+        previewTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            while !Task.isCancelled {
+                self?.capturePreview()
+                try? await Task.sleep(for: .seconds(60))
+            }
+        }
+    }
+
+    private func stopPreviews() {
+        previewTask?.cancel()
+        previewTask = nil
+    }
+
+    private func capturePreview() {
+        guard hasPicture, let framebuffer else { return }
+        ScreenPreviews.shared.capture(framebuffer, for: endpoint.id)
     }
 
     func vncClient(_ client: VNCClient, didUpdateCursor cursor: RemoteCursor) {
@@ -271,6 +304,8 @@ final class SessionController: ObservableObject, VNCClientDelegate {
 
     func vncClient(_ client: VNCClient, didDisconnectWithError error: Error?) {
         guard client === self.client else { return }
+        if phase == .connected { capturePreview() } // the connection dropped; keep its last screen
+        stopPreviews()
         desktopView?.framebufferView.releaseAllInput()
         switch error {
         case VNCError.serverIdentityUnverified(let identity)?:

@@ -41,6 +41,9 @@ struct EndpointEditor: View {
                         .textContentType(.URL)
                         .autocorrectionDisabled()
                 }
+                Section("Icon") {
+                    IconPicker(symbol: $endpoint.symbol, tint: $endpoint.tint)
+                }
                 Section {
                     TextField("Username", text: $endpoint.username, prompt: Text("For Macs and Raspberry Pi (system login)"))
                         .textContentType(.username)
@@ -116,5 +119,55 @@ struct EndpointEditor: View {
         }
         onSave(e)
         dismiss()
+    }
+}
+
+/// Symbol grid plus colour swatches, with a live preview tile.
+private struct IconPicker: View {
+    @Binding var symbol: String
+    @Binding var tint: EndpointTint
+
+    private let columns = Array(repeating: GridItem(.fixed(30), spacing: 6), count: 8)
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 16) {
+            SymbolTile(systemName: symbol, size: 52, tint: tint.color)
+                .shadow(color: tint.color.opacity(0.3), radius: 8, y: 4)
+                .animation(.snappy, value: tint)
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    ForEach(EndpointTint.allCases) { option in
+                        Button { tint = option } label: {
+                            Circle()
+                                .fill(option.color.gradient)
+                                .frame(width: 18, height: 18)
+                                .padding(3)
+                                .overlay(Circle().strokeBorder(option == tint ? Color.primary.opacity(0.6) : .clear, lineWidth: 2))
+                        }
+                        .buttonStyle(.plain)
+                        .help(option.rawValue.capitalized)
+                        .accessibilityLabel(option.rawValue.capitalized)
+                        .accessibilityAddTraits(option == tint ? .isSelected : [])
+                    }
+                }
+                LazyVGrid(columns: columns, alignment: .leading, spacing: 6) {
+                    ForEach(EndpointSymbols.all, id: \.self) { name in
+                        Button { symbol = name } label: {
+                            Image(systemName: name)
+                                .font(.system(size: 14))
+                                .frame(width: 30, height: 30)
+                                .foregroundStyle(name == symbol ? tint.color : .secondary)
+                                .background(name == symbol ? tint.color.opacity(0.2) : .clear,
+                                            in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(name)
+                        .accessibilityAddTraits(name == symbol ? .isSelected : [])
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 4)
     }
 }

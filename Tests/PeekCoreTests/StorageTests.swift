@@ -1,4 +1,5 @@
 @testable import PeekCore
+import ImageIO
 import XCTest
 
 final class StorageTests: XCTestCase {
@@ -43,6 +44,47 @@ final class StorageTests: XCTestCase {
         let e = try JSONDecoder().decode(Endpoint.self, from: Data(json.utf8))
         XCTAssertEqual(e.port, 5900)
         XCTAssertEqual(e.scaling, .fit)
+        XCTAssertEqual(e.symbol, Endpoint.defaultSymbol)
+        XCTAssertEqual(e.tint, .blue)
+    }
+
+    func testIconRoundTripsAndUnknownTintFallsBack() throws {
+        var e = Endpoint(host: "h")
+        e.symbol = "server.rack"
+        e.tint = .orange
+        let decoded = try JSONDecoder().decode(Endpoint.self, from: JSONEncoder().encode(e))
+        XCTAssertEqual(decoded.symbol, "server.rack")
+        XCTAssertEqual(decoded.tint, .orange)
+        let json = #"{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","host":"h","tint":"chartreuse"}"#
+        XCTAssertEqual(try JSONDecoder().decode(Endpoint.self, from: Data(json.utf8)).tint, .blue)
+    }
+
+    func testScreenPreviewSavesDownscaledJPEG() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("peek-previews-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var store = ScreenPreviewStore(directory: dir)
+        store.maxDimension = 100
+        let fb = Framebuffer(width: 400, height: 200)
+        fb.fill(x: 0, y: 0, width: 400, height: 200, color: 0xFFFF_0000) // red
+        let id = UUID()
+        try store.save(fb, for: id)
+        try store.save(fb, for: id) // replacing an existing preview works too
+
+        let source = try XCTUnwrap(CGImageSourceCreateWithURL(store.url(for: id) as CFURL, nil))
+        let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        XCTAssertEqual(image.width, 100)
+        XCTAssertEqual(image.height, 50)
+        let ctx = CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.draw(image, in: CGRect(x: -50, y: -25, width: 100, height: 50))
+        let px = ctx.data!.assumingMemoryBound(to: UInt8.self)
+        XCTAssertGreaterThan(px[0], 230, "red")
+        XCTAssertLessThan(px[1], 25)
+        XCTAssertLessThan(px[2], 25)
+
+        store.delete(id)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.url(for: id).path))
     }
 
     func testKeychainRoundTrip() throws {

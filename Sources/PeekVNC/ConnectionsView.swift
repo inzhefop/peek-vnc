@@ -73,7 +73,8 @@ struct ConnectionsView: View {
                         .foregroundStyle(.secondary)
                 }
                 ForEach(filtered) { endpoint in
-                    SidebarRow(title: endpoint.displayName, subtitle: endpoint.address, systemImage: "display", tint: .accentColor)
+                    SidebarRow(title: endpoint.displayName, subtitle: endpoint.address,
+                               systemImage: endpoint.resolvedSymbol, tint: endpoint.tint.color)
                         .tag(SidebarItem.endpoint(endpoint.id))
                 }
                 .onMove { source, destination in
@@ -171,6 +172,7 @@ struct ConnectionsView: View {
 
     private func delete(_ endpoint: Endpoint) {
         KeychainStore().deletePassword(for: endpoint.id)
+        ScreenPreviews.shared.delete(endpoint.id)
         store.delete(endpoint.id)
         if selection == .endpoint(endpoint.id) { selection = nil }
     }
@@ -235,17 +237,24 @@ private struct DetailBackground: View {
     }
 }
 
-/// Large icon, title and subtitle at the top of a detail pane.
+/// Large icon (or the connection's last screen), title and subtitle at the top of a detail pane.
 private struct DetailHero: View {
     let systemImage: String
     let title: String
     let subtitle: String
     var tint: Color = .accentColor
+    var preview: NSImage?
+
+    private static let previewBox = CGSize(width: 400, height: 225)
 
     var body: some View {
-        VStack(spacing: 14) {
-            SymbolTile(systemName: systemImage, size: 88, tint: tint)
-                .shadow(color: tint.opacity(0.35), radius: 18, y: 8)
+        VStack(spacing: 16) {
+            if let preview {
+                screenshot(preview)
+            } else {
+                SymbolTile(systemName: systemImage, size: 88, tint: tint)
+                    .shadow(color: tint.opacity(0.35), radius: 18, y: 8)
+            }
             VStack(spacing: 4) {
                 Text(title)
                     .font(.largeTitle.weight(.semibold))
@@ -257,6 +266,28 @@ private struct DetailHero: View {
             }
         }
     }
+
+    /// The screenshot with the connection's icon as a badge on its corner.
+    private func screenshot(_ image: NSImage) -> some View {
+        let box = Self.previewBox
+        let scale = min(box.width / max(image.size.width, 1), box.height / max(image.size.height, 1))
+        let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        return Image(nsImage: image)
+            .resizable()
+            .interpolation(.high)
+            .frame(width: size.width, height: size.height)
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(.white.opacity(0.14), lineWidth: 1))
+            .shadow(color: .black.opacity(0.35), radius: 22, y: 12)
+            .overlay(alignment: .bottomLeading) {
+                SymbolTile(systemName: systemImage, size: 40, tint: tint)
+                    .shadow(color: .black.opacity(0.3), radius: 6, y: 3)
+                    .offset(x: -12, y: 12)
+            }
+            .padding(.bottom, 4)
+            .accessibilityLabel("Last screen of \(title)")
+    }
 }
 
 private struct EndpointDetail: View {
@@ -265,11 +296,19 @@ private struct EndpointDetail: View {
     let onEdit: () -> Void
 
     @State private var hasPassword = false
+    @State private var preview: NSImage?
+    @ObservedObject private var previews = ScreenPreviews.shared
+    @AppStorage(Preferences.screenPreviews) private var showPreviews = true
+
+    private struct PreviewKey: Equatable {
+        var id: UUID, revision: Int, enabled: Bool
+    }
 
     var body: some View {
         ScrollView {
             VStack(spacing: 28) {
-                DetailHero(systemImage: "display", title: endpoint.displayName, subtitle: endpoint.address)
+                DetailHero(systemImage: endpoint.resolvedSymbol, title: endpoint.displayName,
+                           subtitle: endpoint.address, tint: endpoint.tint.color, preview: preview)
 
                 HStack(spacing: 10) {
                     Button(action: onEdit) {
@@ -314,8 +353,11 @@ private struct EndpointDetail: View {
         }
         .scrollBounceBehavior(.basedOnSize)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(DetailBackground())
+        .background(DetailBackground(tint: endpoint.tint.color))
         .task(id: endpoint) { hasPassword = KeychainStore().hasPassword(for: endpoint.id) }
+        .task(id: PreviewKey(id: endpoint.id, revision: previews.revision, enabled: showPreviews)) {
+            preview = showPreviews ? previews.image(for: endpoint.id) : nil
+        }
     }
 }
 
