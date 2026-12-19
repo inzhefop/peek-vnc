@@ -72,6 +72,25 @@ public enum KeySym {
         }
     }
 
+    /// Key events (keysym, down) that type `text`, for "paste as keystrokes". Line breaks become
+    /// Return (CRLF counts once). Uppercase ASCII letters are wrapped in Shift, which servers that
+    /// already add Shift for the keysym tolerate; other characters rely on the server's keymap.
+    public static func typing(_ text: String) -> [(keysym: UInt32, down: Bool)] {
+        var events: [(keysym: UInt32, down: Bool)] = []
+        var previousCR = false
+        for scalar in text.unicodeScalars {
+            defer { previousCR = scalar == "\r" }
+            if scalar == "\n" && previousCR { continue }
+            guard let sym = character(scalar), sym != escape, sym != backspace else { continue }
+            let shifted = ("A"..."Z").contains(scalar)
+            if shifted { events.append((shiftL, true)) }
+            events.append((sym, true))
+            events.append((sym, false))
+            if shifted { events.append((shiftL, false)) }
+        }
+        return events
+    }
+
     /// Keysym for a typed character (from `charactersIgnoringModifiers`).
     public static func character(_ scalar: Unicode.Scalar) -> UInt32? {
         let v = scalar.value

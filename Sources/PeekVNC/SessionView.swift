@@ -31,8 +31,25 @@ struct SessionView: View {
             RemoteDesktopRepresentable(controller: controller, scaling: controller.scaling)
             overlay
         }
+        .overlay(alignment: .bottom) {
+            if let toast = controller.toast {
+                Label(toast.text, systemImage: toast.systemImage)
+                    .font(.callout.weight(.medium))
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .glassCard(cornerRadius: 100)
+                    .environment(\.colorScheme, .dark)
+                    .padding(.bottom, 24)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .id(toast.id)
+                    .allowsHitTesting(false)
+            }
+        }
+        .animation(.spring(duration: 0.35), value: controller.toast)
         .frame(minWidth: 320, minHeight: 200)
-        .background(Color.black)
+        // Black only below the title bar: by default a background extends into the safe area, which
+        // on macOS 26+ (content under the title bar) would paint the title bar black too.
+        .background(Color.black, ignoresSafeAreaEdges: [])
         .navigationTitle(controller.endpoint.displayName)
         .focusedSceneObject(controller)
         .sheet(item: $controller.credentialRequest) { request in

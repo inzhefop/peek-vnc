@@ -24,6 +24,8 @@ final class SessionController: ObservableObject, VNCClientDelegate {
     @Published var identityRequest: ServerIdentity?
     @Published var scaling: ScalingMode
     @Published private(set) var quality: PictureQuality
+    /// A short message shown over the session (e.g. "Copied from Pi5"), cleared after a moment.
+    @Published private(set) var toast: Toast?
 
     private(set) var endpoint: Endpoint
     private let store: EndpointStore
@@ -36,6 +38,13 @@ final class SessionController: ObservableObject, VNCClientDelegate {
     private var sessionPassword: String?
     private var lastPasteboardChange = NSPasteboard.general.changeCount
     private var hasFittedWindow = false
+    private var toastTask: Task<Void, Never>?
+
+    struct Toast: Equatable {
+        var systemImage: String
+        var text: String
+        let id = UUID()
+    }
 
     init(endpoint: Endpoint, store: EndpointStore, keychain: KeychainStore = KeychainStore()) {
         self.endpoint = endpoint
@@ -143,6 +152,46 @@ final class SessionController: ObservableObject, VNCClientDelegate {
     func refresh() { client?.requestRefresh() }
     func fitWindow() { desktopView?.fitWindowToFramebuffer() }
 
+    var canTypeClipboard: Bool {
+        phase == .connected && !endpoint.viewOnly
+    }
+
+    /// Types the Mac clipboard on the remote as key presses. Works where clipboard sync doesn't:
+    /// login screens, terminals, servers without clipboard support, or text the remote can't
+    /// receive as cut text.
+    func typeClipboard() {
+        guard canTypeClipboard, let client else { return }
+        guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else {
+            showToast("Clipboard has no text", systemImage: "doc.on.clipboard")
+            return
+        }
+        if text.count > 2000 {
+            let alert = NSAlert()
+            alert.messageText = "Type \(text.count.formatted()) characters?"
+            alert.informativeText = "The clipboard is typed on “\(endpoint.displayName)” key by key, which can take a while."
+            alert.addButton(withTitle: "Type")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        // The ⌃⌘ of the shortcut already went to the remote as held modifiers; let go of them first.
+        desktopView?.framebufferView.releaseAllInput()
+        for event in KeySym.typing(text) { client.sendKey(event.keysym, down: event.down) }
+        showToast("Typed \(text.count.formatted()) characters", systemImage: "keyboard")
+    }
+
+    func showToast(_ text: String, systemImage: String) {
+        toast = Toast(systemImage: systemImage, text: text)
+        toastTask?.cancel()
+        toastTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1.8))
+            guard !Task.isCancelled else { return }
+            self?.toast = nil
+        }
+    }
+
+    /// Offers the Mac clipboard to the remote if it changed since the last time. Called when the
+    /// window becomes key and before forwarding shortcut keys, so a paste on the remote always
+    /// sees what was copied on the Mac last.
     func pushLocalClipboardIfChanged() {
         let pb = NSPasteboard.general
         guard pb.changeCount != lastPasteboardChange else { return }
@@ -201,12 +250,14 @@ final class SessionController: ObservableObject, VNCClientDelegate {
     }
 
     func vncClient(_ client: VNCClient, didReceiveClipboard text: String) {
-        guard client === self.client, !endpoint.viewOnly else { return }
+        // Copying *out* is allowed in view-only sessions too: it sends nothing to the remote.
+        guard client === self.client, !text.isEmpty else { return }
         let pb = NSPasteboard.general
         guard pb.string(forType: .string) != text else { return }
         pb.clearContents()
         pb.setString(text, forType: .string)
         lastPasteboardChange = pb.changeCount
+        showToast("Copied from \(endpoint.displayName)", systemImage: "doc.on.clipboard")
     }
 
     func vncClient(_ client: VNCClient, didChangeDesktopName name: String) {

@@ -67,6 +67,75 @@ final class ClientTests: XCTestCase {
         client.disconnect()
     }
 
+    /// Extended Clipboard: caps exchange, then UTF-8 text in both directions via notify/request/provide.
+    func testExtendedClipboardRoundTrip() async throws {
+        typealias X = ExtendedClipboard
+        let received = LockedBox<String>()
+        let server = try FakeServer { s in
+            func readExtended() throws -> (flags: UInt32, payload: [UInt8]) {
+                XCTAssertEqual(try s.u8(), 6)
+                try s.skip(3)
+                let length = Int(Int32(bitPattern: try s.u32()))
+                XCTAssertLessThan(length, 0, "expected an extended (negative-length) message")
+                return (try s.u32(), try s.bytes(-length - 4))
+            }
+            try s.write(Array("RFB 003.008\n".utf8))
+            _ = try s.bytes(12)
+            try s.write([1, 1])
+            _ = try s.u8()
+            try s.write(be32(0))
+            _ = try s.u8()
+            try s.write(be16(4) + be16(2) + [UInt8](repeating: 0, count: 16) + be32(1) + [0x58])
+            _ = try s.bytes(20)
+            XCTAssertEqual(try s.u8(), 2)
+            try s.skip(1)
+            let encodings = try (0..<Int(try s.u16())).map { _ in Int32(bitPattern: try s.u32()) }
+            XCTAssertTrue(encodings.contains(X.pseudoEncoding))
+            _ = try s.bytes(10)
+
+            try s.write(X.message(type: 3, flags: X.caps | X.text | X.request | X.peek | X.notify | X.provide,
+                                  payload: be32(1 << 20)))
+            let caps = try readExtended()
+            XCTAssertEqual(caps.flags & X.caps, X.caps)
+            XCTAssertEqual(caps.flags & X.text, X.text)
+
+            // Remote → local: notify, client requests, server provides.
+            try s.write(X.message(type: 3, flags: X.notify | X.text))
+            XCTAssertEqual(try readExtended().flags, X.request | X.text)
+            try s.write(X.provideMessage(type: 3, text: "héllo 👋\nzweite Zeile"))
+
+            // Local → remote: client notifies, server requests, client provides.
+            XCTAssertEqual(try readExtended().flags, X.notify | X.text)
+            try s.write(X.message(type: 3, flags: X.request | X.text))
+            let provided = try readExtended()
+            XCTAssertEqual(provided.flags, X.provide | X.text)
+            received.value = try X.decodeProvide(flags: provided.flags, payload: provided.payload)
+        }
+
+        let recorder = Recorder()
+        let client = VNCClient(configuration: .init(host: "127.0.0.1", port: server.port))
+        await MainActor.run { client.delegate = recorder }
+        client.start()
+        let clip = try await recorder.waitForClipboard()
+        XCTAssertEqual(clip, "héllo 👋\nzweite Zeile")
+        client.sendClipboard("Grüße ✓ 日本\nline 2")
+        try server.wait()
+        XCTAssertEqual(received.value, "Grüße ✓ 日本\nline 2")
+        client.disconnect()
+    }
+
+    func testTypingKeyEvents() {
+        let events = KeySym.typing("aB\r\n€")
+        XCTAssertEqual(events.map(\.keysym), [0x61, 0x61, KeySym.shiftL, 0x42, 0x42, KeySym.shiftL,
+                                               KeySym.returnKey, KeySym.returnKey, 0x0100_20AC, 0x0100_20AC])
+        XCTAssertEqual(events.map(\.down), [true, false, true, true, false, false, true, false, true, false])
+    }
+
+    func testLegacyCutTextPrefersUTF8() {
+        XCTAssertEqual(ExtendedClipboard.decodeLegacy(Array("Grüße ✓".utf8)), "Grüße ✓")
+        XCTAssertEqual(ExtendedClipboard.decodeLegacy([0x47, 0x72, 0xFC, 0xDF, 0x65]), "Grüße") // Latin-1
+    }
+
     func testMissingPasswordReportsCredentialsRequired() async throws {
         let server = try FakeServer { s in
             try s.write(Array("RFB 003.889\n".utf8)) // Apple's version string
@@ -113,6 +182,15 @@ final class ClientTests: XCTestCase {
 }
 
 // MARK: - Helpers
+
+final class LockedBox<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: T?
+    var value: T? {
+        get { lock.lock(); defer { lock.unlock() }; return stored }
+        set { lock.lock(); stored = newValue; lock.unlock() }
+    }
+}
 
 @MainActor
 final class Recorder: VNCClientDelegate {

@@ -287,6 +287,10 @@ final class FramebufferView: NSView {
     }
 
     override func keyDown(with event: NSEvent) {
+        // Ctrl+V, Ctrl+Shift+V, Shift+Insert: make sure the remote has the latest Mac clipboard.
+        if !event.modifierFlags.intersection([.control, .command]).isEmpty || event.keyCode == 114 {
+            session?.pushLocalClipboardIfChanged()
+        }
         guard let sym = keysym(for: event) else { return }
         pressedKeys[event.keyCode] = sym
         session?.client?.sendKey(sym, down: true)
@@ -313,6 +317,7 @@ final class FramebufferView: NSView {
 
         // AppKit doesn't reliably deliver keyUp for ⌘-combinations, so send press and release now.
         guard let sym = keysym(for: event) else { return true }
+        session?.pushLocalClipboardIfChanged() // ⌘V on a Mac server pastes what was copied here
         session?.client?.sendKey(sym, down: true)
         session?.client?.sendKey(sym, down: false)
         return true

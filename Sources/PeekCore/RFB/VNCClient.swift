@@ -141,7 +141,7 @@ public final class VNCClient: @unchecked Sendable {
     static func encodings(for quality: PictureQuality) -> [Int32] {
         let fallbacks = [Encoding.hextile, Encoding.zlib, Encoding.coRRE, Encoding.rre, Encoding.copyRect, Encoding.raw]
         let pseudo = [Encoding.cursor, Encoding.xCursor, Encoding.desktopSize, Encoding.extendedDesktopSize,
-                      Encoding.desktopName, Encoding.lastRect]
+                      Encoding.desktopName, Encoding.lastRect, ExtendedClipboard.pseudoEncoding]
         switch quality {
         case .lossless:
             // No JPEG quality level, so Tight stays lossless too. Low zlib effort = more fps.
@@ -170,6 +170,11 @@ public final class VNCClient: @unchecked Sendable {
     private var tightProtocol = false
     /// Whether the chosen auth method uses a username (for the credentials prompt on failure).
     private var authUsesUsername = false
+    /// Extended Clipboard actions the server announced in its caps; nil = legacy Latin-1 cut text.
+    /// Guarded by `lock`, like `localClipboard`.
+    private var serverClipboardActions: UInt32?
+    /// The last local clipboard text handed to `sendClipboard`, provided when the server asks.
+    private var localClipboard: String?
 
     public init(configuration: Configuration) {
         self.configuration = configuration
@@ -506,11 +511,17 @@ public final class VNCClient: @unchecked Sendable {
                 notify { $0.vncClientDidRingBell(self) }
             case 3:
                 try s.skip(3)
-                let length = Int(try s.u32())
+                let rawLength = Int(Int32(bitPattern: try s.u32()))
+                let length = abs(rawLength)
                 guard length < 64 << 20 else { throw VNCError.protocolError("Oversized clipboard") }
-                let data = try s.bytes(length)
-                let text = String(data: Data(data), encoding: .isoLatin1) ?? ""
-                notify { $0.vncClient(self, didReceiveClipboard: text) }
+                if rawLength < 0 {
+                    guard length >= 4 else { throw VNCError.protocolError("Bad extended clipboard message") }
+                    let flags = try s.u32()
+                    try handleExtendedClipboard(flags: flags, payload: try s.bytes(length - 4))
+                } else {
+                    let text = ExtendedClipboard.decodeLegacy(try s.bytes(length))
+                    notify { $0.vncClient(self, didReceiveClipboard: text) }
+                }
             default:
                 throw VNCError.protocolError("Unknown server message type \(type)")
             }
@@ -684,10 +695,68 @@ public final class VNCClient: @unchecked Sendable {
         send([5, buttons] + be16(UInt16(clamping: max(x, 0))) + be16(UInt16(clamping: max(y, 0))))
     }
 
+    /// Offers local clipboard text to the server: UTF-8 via Extended Clipboard when the server
+    /// supports it, otherwise as Latin-1 cut text (characters outside Latin-1 become "?").
     public func sendClipboard(_ text: String) {
         guard !configuration.viewOnly else { return }
-        let bytes = Array(text.data(using: .isoLatin1, allowLossyConversion: true) ?? Data())
-        send([6, 0, 0, 0] + be32(UInt32(bytes.count)) + bytes)
+        lock.lock()
+        localClipboard = text
+        let actions = serverClipboardActions
+        lock.unlock()
+        if let actions {
+            announceClipboard(text, serverActions: actions)
+        } else {
+            let bytes = Array(text.data(using: .isoLatin1, allowLossyConversion: true) ?? Data())
+            send([6, 0, 0, 0] + be32(UInt32(bytes.count)) + bytes)
+        }
+    }
+
+    private func announceClipboard(_ text: String, serverActions: UInt32) {
+        typealias X = ExtendedClipboard
+        if serverActions & X.notify != 0 {
+            send(X.message(type: 6, flags: X.notify | X.text)) // server requests it when it wants it
+        } else if serverActions & X.provide != 0 {
+            send(X.provideMessage(type: 6, text: text))
+        }
+    }
+
+    /// Runs on the reader thread.
+    private func handleExtendedClipboard(flags: UInt32, payload: [UInt8]) throws {
+        typealias X = ExtendedClipboard
+        if flags & X.caps != 0 {
+            lock.lock()
+            serverClipboardActions = flags & X.actionMask
+            let local = configuration.viewOnly ? nil : localClipboard
+            lock.unlock()
+            send(X.capsMessage(type: 6))
+            // Anything sent before the caps went out as Latin-1; offer it again in full.
+            if let local { announceClipboard(local, serverActions: flags & X.actionMask) }
+            return
+        }
+        lock.lock()
+        let serverActions = serverClipboardActions ?? 0
+        let local = configuration.viewOnly ? nil : localClipboard
+        lock.unlock()
+        switch flags & X.actionMask {
+        case X.notify:
+            if flags & X.text != 0, serverActions & X.request != 0 {
+                send(X.message(type: 6, flags: X.request | X.text))
+            }
+        case X.request:
+            if flags & X.text != 0, let local, serverActions & X.provide != 0 {
+                send(X.provideMessage(type: 6, text: local))
+            }
+        case X.peek:
+            if serverActions & X.notify != 0 {
+                send(X.message(type: 6, flags: X.notify | (local == nil ? 0 : X.text)))
+            }
+        case X.provide:
+            if let text = try X.decodeProvide(flags: flags, payload: payload) {
+                notify { $0.vncClient(self, didReceiveClipboard: text) }
+            }
+        default:
+            break // unknown action: ignore, as the extension requires
+        }
     }
 
     static func setEncodingsMessage(_ quality: PictureQuality) -> [UInt8] {

@@ -140,6 +140,9 @@ struct SessionCommands: Commands {
             Button("Send Ctrl-Alt-Delete") { session?.sendCtrlAltDel() }
                 .keyboardShortcut(.delete, modifiers: [.command, .control])
                 .disabled(session?.phase != .connected)
+            Button("Type Clipboard as Keystrokes") { session?.typeClipboard() }
+                .keyboardShortcut("v", modifiers: [.command, .control])
+                .disabled(session?.canTypeClipboard != true)
             Button("Refresh Screen") { session?.refresh() }
                 .keyboardShortcut("r", modifiers: [.command, .control])
                 .disabled(session?.phase != .connected)
