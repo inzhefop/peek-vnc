@@ -44,6 +44,7 @@ struct ConnectionsView: View {
                     .help("Add a VNC server")
             }
         }
+        .modifier(SeamlessToolbar())
         .sheet(item: $editing) { target in
             EndpointEditor(target: target) { saved in
                 store.save(saved)
@@ -72,7 +73,7 @@ struct ConnectionsView: View {
                         .foregroundStyle(.secondary)
                 }
                 ForEach(filtered) { endpoint in
-                    EndpointRow(endpoint: endpoint)
+                    SidebarRow(title: endpoint.displayName, subtitle: endpoint.address, systemImage: "display", tint: .accentColor)
                         .tag(SidebarItem.endpoint(endpoint.id))
                 }
                 .onMove { source, destination in
@@ -83,7 +84,7 @@ struct ConnectionsView: View {
             if !browser.servers.isEmpty {
                 Section("Nearby") {
                     ForEach(browser.servers) { server in
-                        Label(server.name, systemImage: "dot.radiowaves.left.and.right")
+                        SidebarRow(title: server.name, subtitle: "Bonjour", systemImage: "dot.radiowaves.left.and.right", tint: .teal)
                             .tag(SidebarItem.nearby(server.id))
                     }
                 }
@@ -139,8 +140,12 @@ struct ConnectionsView: View {
         } description: {
             Text(store.endpoints.isEmpty ? "Add a VNC server to get started." : "Select a connection.")
         } actions: {
-            Button("New Connection…") { newEndpoint() }
+            Button { newEndpoint() } label: { Label("New Connection", systemImage: "plus") }
+                .prominentGlassButton()
+                .controlSize(.large)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(DetailBackground())
     }
 
     private func newEndpoint() {
@@ -190,20 +195,67 @@ struct ConnectionsView: View {
     }
 }
 
-private struct EndpointRow: View {
-    let endpoint: Endpoint
+/// On macOS 15+ the toolbar has no background of its own: one continuous bar over sidebar and
+/// detail, with the glass controls floating on the content instead of a separate title strip.
+private struct SeamlessToolbar: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 15, *) {
+            content.toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+        } else {
+            content
+        }
+    }
+}
+
+private struct SidebarRow: View {
+    let title: String
+    let subtitle: String
+    let systemImage: String
+    let tint: Color
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: "display")
-                .foregroundStyle(.tint)
-                .frame(width: 20)
+            SymbolTile(systemName: systemImage, size: 28, tint: tint)
             VStack(alignment: .leading, spacing: 1) {
-                Text(endpoint.displayName).lineLimit(1)
-                Text(endpoint.address).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Text(title).lineLimit(1)
+                Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 3)
+    }
+}
+
+/// A faint accent wash behind the detail pane, so the glass above it has something to refract.
+private struct DetailBackground: View {
+    var tint: Color = .accentColor
+
+    var body: some View {
+        LinearGradient(colors: [tint.opacity(0.10), .clear], startPoint: .top, endPoint: .center)
+            .ignoresSafeArea()
+    }
+}
+
+/// Large icon, title and subtitle at the top of a detail pane.
+private struct DetailHero: View {
+    let systemImage: String
+    let title: String
+    let subtitle: String
+    var tint: Color = .accentColor
+
+    var body: some View {
+        VStack(spacing: 14) {
+            SymbolTile(systemName: systemImage, size: 88, tint: tint)
+                .shadow(color: tint.opacity(0.35), radius: 18, y: 8)
+            VStack(spacing: 4) {
+                Text(title)
+                    .font(.largeTitle.weight(.semibold))
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+        }
     }
 }
 
@@ -215,44 +267,78 @@ private struct EndpointDetail: View {
     @State private var hasPassword = false
 
     var body: some View {
-        VStack(spacing: 24) {
-            Spacer()
-            Image(systemName: "display")
-                .font(.system(size: 64, weight: .thin))
-                .foregroundStyle(.tint)
-            VStack(spacing: 6) {
-                Text(endpoint.displayName).font(.largeTitle.weight(.semibold))
-                Text(endpoint.address).font(.title3).foregroundStyle(.secondary).textSelection(.enabled)
-            }
-            Button(action: onConnect) {
-                Label("Connect", systemImage: "play.fill").frame(minWidth: 140)
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .keyboardShortcut(.defaultAction)
+        ScrollView {
+            VStack(spacing: 28) {
+                DetailHero(systemImage: "display", title: endpoint.displayName, subtitle: endpoint.address)
 
-            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
-                row("Username", endpoint.username.isEmpty ? "—" : endpoint.username)
-                row("Password", hasPassword ? "Saved in Keychain" : "Not saved")
-                row("Mode", endpoint.viewOnly ? "View only" : "Full control")
-                row("Picture", endpoint.quality.title)
-                row("Server identity", endpoint.trustedServerKeys.isEmpty ? "Not verified" : "Verified")
-                row("Last connected", endpoint.lastConnected.map { $0.formatted(.relative(presentation: .named)) } ?? "Never")
+                HStack(spacing: 10) {
+                    Button(action: onEdit) {
+                        Label("Edit", systemImage: "slider.horizontal.3").frame(minWidth: 70)
+                    }
+                    .glassButton()
+                    Button(action: onConnect) {
+                        Label("Connect", systemImage: "play.fill").frame(minWidth: 110)
+                    }
+                    .prominentGlassButton()
+                    .keyboardShortcut(.defaultAction)
+                }
+                .controlSize(.extraLarge)
+
+                VStack(spacing: 0) {
+                    InfoRow(icon: "person.fill", label: "Username",
+                            value: endpoint.username.isEmpty ? "None" : endpoint.username)
+                    Divider().padding(.leading, 44)
+                    InfoRow(icon: "key.fill", label: "Password",
+                            value: hasPassword ? "Saved in Keychain" : "Ask when connecting")
+                    Divider().padding(.leading, 44)
+                    InfoRow(icon: endpoint.viewOnly ? "eye.fill" : "cursorarrow.motionlines", label: "Mode",
+                            value: endpoint.viewOnly ? "View only" : "Full control")
+                    Divider().padding(.leading, 44)
+                    InfoRow(icon: "photo.fill", label: "Picture", value: endpoint.quality.title)
+                    Divider().padding(.leading, 44)
+                    InfoRow(icon: endpoint.trustedServerKeys.isEmpty ? "shield" : "checkmark.shield.fill",
+                            label: "Server identity",
+                            value: endpoint.trustedServerKeys.isEmpty ? "Not verified" : "Verified",
+                            valueTint: endpoint.trustedServerKeys.isEmpty ? nil : .green)
+                    Divider().padding(.leading, 44)
+                    InfoRow(icon: "clock.fill", label: "Last connected",
+                            value: endpoint.lastConnected.map { $0.formatted(.relative(presentation: .named)) } ?? "Never")
+                }
+                .padding(.vertical, 6)
+                .glassCard(cornerRadius: 18)
+                .frame(maxWidth: 420)
             }
-            .font(.callout)
-            Button("Edit…", action: onEdit)
-            Spacer()
+            .padding(.horizontal, 32)
+            .padding(.vertical, 48)
+            .frame(maxWidth: .infinity)
         }
-        .padding()
+        .scrollBounceBehavior(.basedOnSize)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(DetailBackground())
         .task(id: endpoint) { hasPassword = KeychainStore().hasPassword(for: endpoint.id) }
     }
+}
 
-    private func row(_ label: String, _ value: String) -> some View {
-        GridRow {
-            Text(label).foregroundStyle(.secondary).gridColumnAlignment(.trailing)
+private struct InfoRow: View {
+    let icon: String
+    let label: String
+    let value: String
+    var valueTint: Color?
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+                .foregroundStyle(.secondary)
+                .frame(width: 20)
+            Text(label)
+            Spacer(minLength: 16)
             Text(value)
+                .foregroundStyle(valueTint ?? .secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
     }
 }
 
@@ -262,22 +348,21 @@ private struct NearbyDetail: View {
     let onConnect: () -> Void
 
     var body: some View {
-        VStack(spacing: 20) {
-            Image(systemName: "dot.radiowaves.left.and.right")
-                .font(.system(size: 56, weight: .thin))
-                .foregroundStyle(.tint)
-            Text(server.name).font(.largeTitle.weight(.semibold))
-            Text("Found on your local network").foregroundStyle(.secondary)
-            HStack {
-                Button("Add…", action: onAdd)
-                Button(action: onConnect) { Label("Connect", systemImage: "play.fill") }
-                    .buttonStyle(.borderedProminent)
+        VStack(spacing: 28) {
+            DetailHero(systemImage: "dot.radiowaves.left.and.right", title: server.name,
+                       subtitle: "Found on your local network", tint: .teal)
+            HStack(spacing: 10) {
+                Button(action: onAdd) { Label("Add…", systemImage: "plus").frame(minWidth: 70) }
+                    .glassButton()
+                Button(action: onConnect) { Label("Connect", systemImage: "play.fill").frame(minWidth: 110) }
+                    .prominentGlassButton()
                     .keyboardShortcut(.defaultAction)
             }
-            .controlSize(.large)
+            .controlSize(.extraLarge)
         }
         .padding()
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(DetailBackground(tint: .teal))
     }
 }
 

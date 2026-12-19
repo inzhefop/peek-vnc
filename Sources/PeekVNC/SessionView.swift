@@ -60,6 +60,7 @@ struct SessionView: View {
                 Text(controller.phase == .authenticating ? "Authenticating…" : "Connecting to \(controller.endpoint.address)…")
                     .font(.headline)
                 Button("Cancel") { controller.disconnect() }
+                    .glassButton()
                     .keyboardShortcut(.cancelAction)
             }
         case .disconnected(let message):
@@ -74,7 +75,9 @@ struct SessionView: View {
                 }
                 HStack {
                     Button("Close") { dismiss() }
+                        .glassButton()
                     Button("Reconnect") { controller.connect() }
+                        .prominentGlassButton()
                         .keyboardShortcut(.defaultAction)
                 }
             }
@@ -149,10 +152,11 @@ private struct StatusCard<Content: View>: View {
 
     var body: some View {
         VStack(spacing: 14) { content }
+            .controlSize(.large)
             .padding(28)
             .frame(minWidth: 280)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .shadow(radius: 20)
+            .glassCard(cornerRadius: 24)
+            .environment(\.colorScheme, .dark)
     }
 }
 

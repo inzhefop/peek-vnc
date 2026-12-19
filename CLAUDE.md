@@ -18,6 +18,8 @@ CODESIGN_IDENTITY="Developer ID Application: …" make app   # sign with a real 
 
 Use `make run` to try the app, not `swift run`. Without the `.app` bundle there is no Info.plist, so there is no local-network usage string, no Bonjour entitlement text and no icon. `scripts/make-icon.swift` draws the icon in code, and `build-app.sh` caches its output in `build/AppIcon.icns`.
 
+SwiftPM links with `--sysroot`, so clang can't read the SDK version and stamps the binary `sdk 14.0` (the deployment target). AppKit keys Liquid Glass off that stamp, so a plain SwiftPM binary renders in the legacy pre-macOS-26 style. `build-app.sh` rewrites the stamp with `vtool` (minos stays 14.0) before signing; check it with `otool -l … | grep -A4 LC_BUILD_VERSION`. Glass APIs are wrapped in `Glass.swift` (`glassCard`, `prominentGlassButton`, `glassButton`) with material/bordered fallbacks for macOS 14–15.
+
 ## Layout
 
 - `Sources/PeekCore`: a library with no UI and no AppKit. It holds the RFB protocol, decoders, auth, persistence and Keychain code, and everything in it is unit-testable.
